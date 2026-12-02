@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -18,11 +19,14 @@ pub const MAX_FEEDS: usize = 1_000;
 pub const MAX_URL: usize = 2_048;
 const MAX_OPML: u64 = 4 * 1024 * 1024;
 const MAX_ARTICLE_FILE: u64 = 4 * 1024 * 1024;
+const MAX_ARTICLE_CACHE: u64 = 64 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Subscription {
     pub title: String,
     pub url: Url,
+    #[serde(default)]
+    pub local_access: bool,
 }
 
 pub fn feed_url(value: &str) -> Result<Url> {
@@ -123,6 +127,7 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                             feeds.push(Subscription {
                                 title: crate::feed::clean_title(&title),
                                 url,
+                                local_access: false,
                             });
                         }
                     }
@@ -158,8 +163,29 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
 }
 
 pub fn export_opml(path: &Path, feeds: &[Subscription]) -> Result<()> {
-    let mut file = File::create(path).context("opening export file")?;
-    write_opml(&mut file, feeds)?;
+    let mut bytes = Vec::new();
+    write_opml(&mut bytes, feeds)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_OPML,
+        "Subscription export is too large"
+    );
+
+    let mut file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("opening export file")?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "Choose a regular file for export");
+    if metadata.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .context("making the export readable by its owner only")?;
+    }
+    file.write_all(&bytes)?;
+    file.set_len(bytes.len() as u64)?;
     file.sync_all().context("saving OPML export")
 }
 
@@ -227,16 +253,41 @@ impl Store {
     }
 
     pub fn subscriptions(&self) -> Result<Vec<Subscription>> {
-        let path = self.directory.join("subscriptions.xml");
-        if !path.try_exists()? {
-            return Ok(Vec::new());
+        let path = self.directory.join("subscriptions.json");
+        match File::open(path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_OPML + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 <= MAX_OPML,
+                    "Subscription list is too large"
+                );
+                let feeds: Vec<Subscription> = serde_json::from_slice(&bytes)?;
+                ensure!(feeds.len() <= MAX_FEEDS, "Too many saved subscriptions");
+                for feed in &feeds {
+                    ensure!(
+                        feed_url(feed.url.as_str())? == feed.url,
+                        "Invalid saved feed URL"
+                    );
+                }
+                Ok(feeds)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Older releases stored subscriptions as OPML. No local approvals
+                // can be inferred from those files.
+                let legacy_path = self.directory.join("subscriptions.xml");
+                if !legacy_path.try_exists()? {
+                    return Ok(Vec::new());
+                }
+                read_opml(&legacy_path)
+            }
+            Err(error) => Err(error.into()),
         }
-        read_opml(&path)
     }
 
     pub fn save_subscriptions(&self, feeds: &[Subscription]) -> Result<()> {
-        self.replace(&self.directory.join("subscriptions.xml"), |file| {
-            write_opml(&mut *file, feeds)?;
+        self.replace(&self.directory.join("subscriptions.json"), |file| {
+            serde_json::to_writer(&mut *file, feeds)?;
             ensure!(
                 file.metadata()?.len() <= MAX_OPML,
                 "Subscription list is too large"
@@ -272,12 +323,38 @@ impl Store {
         Ok(feed.articles)
     }
 
-    pub fn save_feed(&self, url: &Url, feed: &Feed) -> Result<()> {
-        self.replace(&self.article_path(url), |file| {
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer(&mut writer, feed)?;
-            writer.flush()?;
-            Ok(())
+    pub fn cache_writer(&self) -> Result<CacheWriter<'_>> {
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(self.directory.join("articles"))? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_cache_file = path
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|stem| {
+                    stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                && path.extension().is_some_and(|ext| ext == "json");
+            if is_cache_file && entry.file_type()?.is_file() {
+                let metadata = entry.metadata()?;
+                bytes = bytes.saturating_add(metadata.len());
+                files.push((
+                    metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    path,
+                    metadata.len(),
+                ));
+            }
+        }
+        files.sort_unstable_by_key(|(time, _, _)| *time);
+        let files = files
+            .into_iter()
+            .map(|(_, path, size)| (path, size))
+            .collect();
+        Ok(CacheWriter {
+            store: self,
+            files,
+            bytes,
         })
     }
 
@@ -291,6 +368,54 @@ impl Store {
         write(temp.as_file_mut())?;
         temp.as_file().sync_all()?;
         temp.persist(path)?;
+        Ok(())
+    }
+}
+
+pub struct CacheWriter<'a> {
+    store: &'a Store,
+    files: VecDeque<(PathBuf, u64)>,
+    bytes: u64,
+}
+
+impl CacheWriter<'_> {
+    pub fn save_feed(&mut self, url: &Url, feed: &Feed) -> Result<()> {
+        let path = self.store.article_path(url);
+        let data = serde_json::to_vec(feed)?;
+        let size = data.len() as u64;
+        ensure!(
+            size <= MAX_ARTICLE_FILE,
+            "Feed exceeds the article cache limit"
+        );
+        let previous = self
+            .files
+            .iter()
+            .find(|(file, _)| file == &path)
+            .map_or(0, |(_, size)| *size);
+
+        while self.bytes.saturating_sub(previous).saturating_add(size) > MAX_ARTICLE_CACHE {
+            let index = self
+                .files
+                .iter()
+                .position(|(file, _)| file != &path)
+                .context("Article cache is full")?;
+            let (old_path, old_size) = &self.files[index];
+            match fs::remove_file(old_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("making room in the article cache"),
+            }
+            self.bytes = self.bytes.saturating_sub(*old_size);
+            self.files.remove(index);
+        }
+
+        self.store
+            .replace(&path, |file| Ok(file.write_all(&data)?))?;
+        if let Some(index) = self.files.iter().position(|(file, _)| file == &path) {
+            self.files.remove(index);
+        }
+        self.bytes = self.bytes.saturating_sub(previous).saturating_add(size);
+        self.files.push_back((path, size));
         Ok(())
     }
 }
@@ -311,6 +436,53 @@ mod tests {
         let mut output = Vec::new();
         write_opml(&mut output, &feeds)?;
         assert_eq!(parse_opml(&output)?, feeds);
+        Ok(())
+    }
+
+    #[test]
+    fn exports_private_files_and_excludes_local_approval() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("subscriptions.xml");
+        fs::write(&path, "old content")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let feed = Subscription {
+            title: "Local feed".to_owned(),
+            url: feed_url("http://localhost:9000/feed.xml")?,
+            local_access: true,
+        };
+        export_opml(&path, std::slice::from_ref(&feed))?;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            read_opml(&path)?,
+            [Subscription {
+                local_access: false,
+                ..feed
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn article_cache_evicts_old_files_when_it_fills() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().to_path_buf();
+        fs::create_dir(directory.join("articles"))?;
+        let store = Store {
+            _lock: Arc::new(File::create(directory.join("lock"))?),
+            directory,
+        };
+        let old_url = feed_url("https://old.example/rss")?;
+        let old_path = store.article_path(&old_url);
+        File::create(&old_path)?.set_len(MAX_ARTICLE_CACHE)?;
+        let current = feed_url("https://example.org/rss")?;
+        let feed = Feed {
+            title: "Current".to_owned(),
+            articles: vec![],
+        };
+
+        store.cache_writer()?.save_feed(&current, &feed)?;
+        assert!(!old_path.try_exists()?);
+        assert!(store.article_path(&current).try_exists()?);
         Ok(())
     }
 

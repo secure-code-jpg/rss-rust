@@ -34,7 +34,7 @@ fn isolated_worker_fetches_one_feed_and_ignores_media() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let mut worker = Command::new(BINARY)
-        .arg("--fetch-worker")
+        .arg("--fetch-supervisor")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -81,7 +81,14 @@ fn isolated_worker_fetches_one_feed_and_ignores_media() -> Result<()> {
         Ok(listener)
     });
 
-    input.write_all(&(url.len() as u32).to_be_bytes())?;
+    input.write_all(&((url.len() + 1) as u32).to_be_bytes())?;
+    input.write_all(&[0])?;
+    input.write_all(url.as_bytes())?;
+    let denied = message(&mut output)?;
+    assert_eq!(denied["Error"], "This local feed requires approval");
+
+    input.write_all(&((url.len() + 1) as u32).to_be_bytes())?;
+    input.write_all(&[1])?;
     input.write_all(url.as_bytes())?;
     drop(input);
     let response = message(&mut output)?;

@@ -13,7 +13,7 @@ case "$destination" in
     *) destination="$project/$destination" ;;
 esac
 mkdir -p "$stage/source/.cargo"
-cp -R Cargo.toml Cargo.lock src packaging "$stage/source/"
+cp -R Cargo.toml Cargo.lock LICENSE src packaging "$stage/source/"
 cp "packaging/$app_id.yml" "$stage/$app_id.yml"
 cargo vendor --locked --versioned-dirs "$stage/source/vendor" > "$stage/vendor-config.toml"
 # Cargo requires a source path relative to the project when building inside Flatpak.

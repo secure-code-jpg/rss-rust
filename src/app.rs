@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -20,6 +21,7 @@ enum Notification {
     Repaint(Instant),
     Import(Result<Option<Vec<Subscription>>>),
     Export(Result<bool>),
+    FetchProgress(String),
     Fetch(Box<FetchReport>),
 }
 
@@ -28,6 +30,8 @@ struct FetchReport {
     titles: Vec<(usize, String)>,
     updated: usize,
     failed: usize,
+    skipped: usize,
+    stopped: bool,
     first_error: Option<String>,
 }
 
@@ -59,6 +63,7 @@ pub fn run(client: Result<Client>) -> Result<()> {
         selected_article: None,
         new_url: String::new(),
         busy: false,
+        stop_fetch: None,
         status,
         client,
     };
@@ -85,6 +90,7 @@ struct Reader {
     selected_article: Option<usize>,
     new_url: String,
     busy: bool,
+    stop_fetch: Option<Arc<AtomicBool>>,
     status: Option<String>,
     client: Option<Client>,
 }
@@ -123,6 +129,7 @@ impl Reader {
         feeds.push(Subscription {
             url,
             title: String::new(),
+            local_access: false,
         });
         self.apply_subscriptions(feeds)?;
         self.new_url.clear();
@@ -171,7 +178,27 @@ impl Reader {
         Ok(added)
     }
 
+    fn set_local_access(&mut self, index: usize, enabled: bool) -> Result<()> {
+        let mut feeds = self.subscriptions.clone();
+        let feed = &mut feeds[index];
+        ensure!(
+            crate::feed::local_candidate(&feed.url),
+            "This feed does not have a local address"
+        );
+        feed.local_access = enabled;
+        self.apply_subscriptions(feeds)?;
+        self.status = Some(if enabled {
+            "Local access approved for this feed".to_owned()
+        } else {
+            "Local access removed for this feed".to_owned()
+        });
+        Ok(())
+    }
+
     fn file_dialog(&mut self, window: Arc<Window>, importing: bool) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.status = None;
         let proxy = self.proxy.clone();
@@ -202,39 +229,66 @@ impl Reader {
         });
     }
 
-    fn fetch(&mut self) {
+    fn fetch(&mut self, selected: Option<usize>) {
+        if self.busy {
+            return;
+        }
         let Some(mut client) = self.client.take() else {
             return;
         };
-        let subscriptions = self.subscriptions.clone();
+        let subscriptions: Vec<_> = match selected {
+            Some(index) => vec![(index, self.subscriptions[index].clone())],
+            None => self.subscriptions.iter().cloned().enumerate().collect(),
+        };
         let proxy = self.proxy.clone();
         let store = self.store.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_fetch = Some(stop.clone());
         self.busy = true;
         self.status = Some(format!("Fetching {} feeds…", subscriptions.len()));
         std::thread::spawn(move || {
             let mut titles = Vec::new();
             let mut updated = 0;
             let mut failed = 0;
+            let mut skipped = 0;
             let mut first_error = None;
-            for (index, subscription) in subscriptions.iter().enumerate() {
-                let result = client.fetch(&subscription.url).and_then(|feed| {
-                    store.save_feed(&subscription.url, &feed)?;
-                    Ok(feed.title)
-                });
+            let mut stopped = false;
+            let mut cache = store.cache_writer();
+            for (position, (index, subscription)) in subscriptions.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    stopped = true;
+                    break;
+                }
+                if !subscription.local_access && crate::feed::local_candidate(&subscription.url) {
+                    skipped += 1;
+                    continue;
+                }
+                let host = subscription.url.host_str().unwrap_or("feed");
+                let progress =
+                    format!("Fetching {}/{} · {host}", position + 1, subscriptions.len(),);
+                let _ = proxy.send_event(Notification::FetchProgress(progress));
+                let result = cache
+                    .as_mut()
+                    .map_err(|error| anyhow::anyhow!("Could not open article cache: {error:#}"))
+                    .and_then(|cache| {
+                        let feed = client.fetch(&subscription.url, subscription.local_access)?;
+                        cache.save_feed(&subscription.url, &feed)?;
+                        Ok(feed.title)
+                    });
                 match result {
                     Ok(title) => {
                         updated += 1;
                         if subscription.title.is_empty() && !title.is_empty() {
-                            titles.push((index, title));
+                            titles.push((*index, title));
                         }
                     }
                     Err(error) => {
                         failed += 1;
-                        first_error.get_or_insert_with(|| format!("{error:#}"));
+                        first_error.get_or_insert_with(|| format!("{host} · {error:#}"));
                     }
                 }
                 if !client.is_usable() {
-                    failed += subscriptions.len() - index - 1;
+                    failed += subscriptions.len() - position - 1;
                     break;
                 }
             }
@@ -243,12 +297,24 @@ impl Reader {
                 titles,
                 updated,
                 failed,
+                skipped,
+                stopped,
                 first_error,
             })));
         });
     }
 
     fn handle_result(&mut self, notification: Notification) {
+        if let Notification::FetchProgress(message) = notification {
+            if self
+                .stop_fetch
+                .as_ref()
+                .is_some_and(|stop| !stop.load(Ordering::Relaxed))
+            {
+                self.status = Some(message);
+            }
+            return;
+        }
         self.busy = false;
         let status = match notification {
             Notification::Import(Ok(Some(feeds))) => self
@@ -263,10 +329,19 @@ impl Reader {
                     titles,
                     updated,
                     failed,
+                    skipped,
+                    stopped,
                     first_error,
                 } = *report;
+                self.stop_fetch = None;
                 self.client = client.is_usable().then_some(client);
                 let mut status = format!("Fetched {updated} · Failed {failed}");
+                if skipped > 0 {
+                    status.push_str(&format!(" · {skipped} local feeds need approval"));
+                }
+                if stopped {
+                    status.push_str(" · Stopped");
+                }
                 if let Some(error) = first_error {
                     status.push_str(" · ");
                     status.push_str(&error);
@@ -285,15 +360,15 @@ impl Reader {
                 }
                 Ok(status)
             }
-            Notification::Repaint(_) => unreachable!(),
+            Notification::Repaint(_) | Notification::FetchProgress(_) => unreachable!(),
         };
         self.status = Some(status.unwrap_or_else(|error| format!("{error:#}")));
     }
 
     fn ui(&mut self, root: &mut egui::Ui, window: &Arc<Window>) {
         egui::Panel::top("toolbar").show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     let field = ui.add(
                         TextEdit::singleline(&mut self.new_url)
                             .hint_text("Feed URL")
@@ -311,12 +386,22 @@ impl Reader {
                     ui.separator();
                     if ui
                         .add_enabled(
+                            self.client.is_some() && self.selected_feed.is_some(),
+                            egui::Button::new("Fetch selected"),
+                        )
+                        .clicked()
+                        && let Some(index) = self.selected_feed
+                    {
+                        self.fetch(Some(index));
+                    }
+                    if ui
+                        .add_enabled(
                             self.client.is_some() && !self.subscriptions.is_empty(),
-                            egui::Button::new("Fetch"),
+                            egui::Button::new("Fetch all"),
                         )
                         .clicked()
                     {
-                        self.fetch();
+                        self.fetch(None);
                     }
                     if ui.button("Import XML").clicked() {
                         self.file_dialog(window.clone(), true);
@@ -326,6 +411,17 @@ impl Reader {
                     }
                 });
             });
+            if let Some(stop) = &self.stop_fetch
+                && ui
+                    .add_enabled(
+                        !stop.load(Ordering::Relaxed),
+                        egui::Button::new("Stop after current"),
+                    )
+                    .clicked()
+            {
+                stop.store(true, Ordering::Relaxed);
+                self.status = Some("Stopping after the current feed…".to_owned());
+            }
         });
 
         if let Some(status) = &self.status {
@@ -351,6 +447,25 @@ impl Reader {
                         self.status = Some(format!("{error:#}"));
                     }
                 });
+                if let Some(index) = self.selected_feed {
+                    let subscription = &self.subscriptions[index];
+                    if crate::feed::local_candidate(&subscription.url) {
+                        let approved = subscription.local_access;
+                        let label = if approved {
+                            "Block local feed"
+                        } else {
+                            "Allow local feed"
+                        };
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new(label))
+                            .on_hover_text(subscription.url.as_str())
+                            .clicked()
+                            && let Err(error) = self.set_local_access(index, !approved)
+                        {
+                            self.status = Some(format!("{error:#}"));
+                        }
+                    }
+                }
                 ui.separator();
                 let mut selection = None;
                 ScrollArea::vertical()

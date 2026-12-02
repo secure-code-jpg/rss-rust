@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use anyhow::{Context, Result, ensure};
+use landlock::{Ruleset, RulesetAttr, RulesetStatus, Scope};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, apply_filter,
@@ -61,7 +62,7 @@ pub fn pin_to_one_cpu() -> Result<()> {
     Ok(())
 }
 
-pub fn restrict_gui() -> Result<()> {
+pub fn restrict_gui() -> Result<bool> {
     let mut rules = BTreeMap::new();
     for syscall in SOCKETS {
         rules.insert(
@@ -89,8 +90,15 @@ pub fn restrict_gui() -> Result<()> {
     }
     #[cfg(target_arch = "x86_64")]
     deny_x32()?;
-    // The host portal must be able to identify the GUI process.
-    install(rules, SeccompAction::Allow, DENIED)
+    // Filesystem-backed Wayland and portal sockets continue to work. A recent
+    // kernel can also keep abstract host sockets outside the GUI's reach.
+    let abstract_sockets_scoped = Ruleset::default()
+        .scope(Scope::AbstractUnixSocket)
+        .and_then(|ruleset| ruleset.create())
+        .and_then(|ruleset| ruleset.restrict_self())
+        .is_ok_and(|status| status.ruleset == RulesetStatus::FullyEnforced);
+    install(rules, SeccompAction::Allow, DENIED)?;
+    Ok(abstract_sockets_scoped)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -156,7 +164,6 @@ pub fn restrict_worker() -> Result<()> {
         libc::SYS_readv,
         libc::SYS_writev,
         libc::SYS_close,
-        libc::SYS_fcntl,
         libc::SYS_fstat,
         libc::SYS_munmap,
         libc::SYS_mremap,
@@ -214,6 +221,34 @@ pub fn restrict_worker() -> Result<()> {
             )?])?],
         );
     }
+    rules.insert(
+        libc::SYS_prctl,
+        vec![SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Eq, libc::PR_SET_NO_NEW_PRIVS)?,
+            condition(1, SeccompCmpOp::Eq, 1)?,
+        ])?],
+    );
+    rules.insert(
+        libc::SYS_seccomp,
+        vec![SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Eq, libc::SECCOMP_SET_MODE_FILTER as i32)?,
+            condition(1, SeccompCmpOp::Eq, 0)?,
+        ])?],
+    );
+    rules.insert(
+        libc::SYS_fcntl,
+        [libc::F_GETFD, libc::F_SETFD, libc::F_GETFL, libc::F_SETFL]
+            .into_iter()
+            .map(|operation| {
+                Ok(SeccompRule::new(vec![condition(
+                    1,
+                    SeccompCmpOp::Eq,
+                    operation,
+                )?])?)
+            })
+            .collect::<Result<Vec<_>>>()?,
+    );
+
     let type_mask = (!(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)) as u32 as u64;
     let mut socket_rules = Vec::new();
     for family in [libc::AF_INET, libc::AF_INET6] {
@@ -240,6 +275,32 @@ pub fn restrict_worker() -> Result<()> {
     );
 
     install(rules, DENIED, SeccompAction::Allow)
+}
+
+pub fn restrict_parser_network() -> Result<()> {
+    // The disposable worker has closed its HTTP and DNS sockets. It never needs
+    // to regain networking while decoding untrusted XML and HTML.
+    let rules = [
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_sendto,
+        libc::SYS_recvfrom,
+        libc::SYS_sendmsg,
+        libc::SYS_recvmsg,
+        libc::SYS_sendmmsg,
+        libc::SYS_recvmmsg,
+        libc::SYS_setsockopt,
+        libc::SYS_getsockopt,
+        libc::SYS_getsockname,
+        libc::SYS_getpeername,
+        libc::SYS_shutdown,
+    ]
+    .into_iter()
+    .map(|syscall| (syscall, Vec::new()))
+    .collect();
+    install(rules, SeccompAction::Allow, DENIED).context("isolating the feed parser")
 }
 
 fn socket_allowed(family: i32) -> bool {
@@ -278,6 +339,15 @@ pub fn check_worker() -> Result<()> {
         std::fs::File::open("/etc/resolv.conf").is_err(),
         "worker can read files after startup"
     );
+    restrict_parser_network()?;
+    ensure!(
+        !socket_allowed(libc::AF_INET),
+        "parser can create IPv4 sockets"
+    );
+    ensure!(
+        !socket_allowed(libc::AF_INET6),
+        "parser can create IPv6 sockets"
+    );
     Ok(())
 }
 
@@ -289,7 +359,7 @@ pub fn check() -> Result<()> {
         status.success(),
         "fetch worker isolation failed its self-check"
     );
-    restrict_gui()?;
+    let abstract_sockets_scoped = restrict_gui()?;
     ensure!(
         socket_allowed(libc::AF_UNIX),
         "GUI cannot create desktop sockets"
@@ -302,6 +372,7 @@ pub fn check() -> Result<()> {
         !socket_allowed(libc::AF_INET6),
         "GUI can create IPv6 sockets"
     );
-    println!("GUI and fetch worker isolation checks passed");
+    println!("GUI, fetch worker and parser isolation checks passed");
+    println!("Abstract host sockets scoped by Landlock: {abstract_sockets_scoped}");
     Ok(())
 }

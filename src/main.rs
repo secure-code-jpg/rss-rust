@@ -15,7 +15,8 @@ fn main() -> anyhow::Result<()> {
         .as_deref()
         .and_then(|arg| arg.to_str())
     {
-        Some("--fetch-worker") => worker::serve(),
+        Some("--fetch-worker") => worker::serve_worker(),
+        Some("--fetch-supervisor") => worker::serve_supervisor(),
         Some("--check-sandbox") => sandbox::check(),
         Some("--check-worker") => sandbox::check_worker(),
         _ => {

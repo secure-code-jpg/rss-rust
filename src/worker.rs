@@ -2,7 +2,6 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,6 +11,10 @@ use url::Url;
 use crate::{feed, sandbox, store};
 
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_REQUEST: usize = store::MAX_URL + 1;
+const WORKER_TIMEOUT: Duration = Duration::from_secs(26);
+const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(32);
+const READY: &[u8] = b"\"Ready\"";
 
 #[derive(Debug, Deserialize, Serialize)]
 enum Reply {
@@ -44,31 +47,62 @@ fn read_message(mut source: impl Read, maximum: usize) -> io::Result<Option<Vec<
 }
 
 fn write_message(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
-    output.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    output.write_all(bytes)?;
+    let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    output.write_all(&frame)?;
     output.flush()
 }
 
-pub fn serve() -> Result<()> {
-    let dns = Arc::new(crate::dns::SystemDns::load());
+fn error_frame(error: anyhow::Error) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Reply::Error(feed::clean_title(
+        &format!("{error:#}"),
+    )))?)
+}
+
+pub fn serve_supervisor() -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    write_message(&mut output, READY)?;
+
+    while let Some(request) = read_message(&mut input, MAX_REQUEST)? {
+        // This process only relays bounded frames. The disposable worker parses
+        // feed data and has no access to the GUI's pipes or files.
+        let result = Client::start_role("--fetch-worker")
+            .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT));
+        let response = match result {
+            Ok(frame) => frame,
+            Err(error) => error_frame(error)?,
+        };
+        write_message(&mut output, &response)?;
+    }
+    Ok(())
+}
+
+pub fn serve_worker() -> Result<()> {
+    let network = feed::Network::load();
     sandbox::restrict_worker()?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    write_message(&mut output, &serde_json::to_vec(&Reply::Ready)?)?;
+    write_message(&mut output, READY)?;
 
-    while let Some(request) = read_message(&mut input, store::MAX_URL)? {
-        let reply = match std::str::from_utf8(&request)
-            .context("Invalid request")
-            .and_then(store::feed_url)
-            .and_then(|url| feed::fetch(&url, dns.clone()))
-        {
-            Ok(result) => Reply::Feed(result),
-            Err(error) => Reply::Error(feed::clean_title(&format!("{error:#}"))),
-        };
-        let response = serde_json::to_vec(&reply)?;
-        ensure!(response.len() <= MAX_REPLY, "Fetch reply is too large");
-        write_message(&mut output, &response)?;
-    }
+    let Some(request) = read_message(&mut input, MAX_REQUEST)? else {
+        return Ok(());
+    };
+    let result = (|| {
+        let (&approval, address) = request.split_first().context("Empty fetch request")?;
+        ensure!(approval <= 1, "Invalid local approval");
+        let url = store::feed_url(std::str::from_utf8(address).context("Invalid request")?)?;
+        network.fetch(&url, approval == 1)
+    })();
+
+    let response = match result {
+        Ok(feed) => serde_json::to_vec(&Reply::Feed(feed))?,
+        Err(error) => error_frame(error)?,
+    };
+    ensure!(response.len() <= MAX_REPLY, "Fetch reply is too large");
+    write_message(&mut output, &response)?;
     Ok(())
 }
 
@@ -81,14 +115,30 @@ pub struct Client {
 
 impl Client {
     pub fn start() -> Result<Self> {
+        Self::start_role("--fetch-supervisor")
+    }
+
+    fn start_role(role: &str) -> Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .arg("--fetch-worker")
+            .arg(role)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear();
-        for name in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
+        for name in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "SSL_CERT_FILE",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
@@ -127,7 +177,7 @@ impl Client {
             usable: true,
         };
         ensure!(
-            matches!(client.receive(Duration::from_secs(3))?, Reply::Ready),
+            client.receive(Duration::from_secs(3))? == READY,
             "Fetch worker did not report sandbox readiness"
         );
         Ok(client)
@@ -137,46 +187,50 @@ impl Client {
         self.usable
     }
 
-    pub fn fetch(&mut self, url: &Url) -> Result<feed::Feed> {
-        ensure!(
-            self.usable,
-            "Fetch worker stopped. Restart Plain RSS to fetch again."
-        );
-        let result = write_message(&mut self.input, url.as_str().as_bytes())
-            .context("Sending URL to the fetch worker")
-            .and_then(|()| self.receive(Duration::from_secs(26)));
-        match result {
-            Ok(Reply::Feed(feed)) => {
-                if let Err(error) = feed.validate() {
-                    self.stop();
-                    return Err(error).context("Fetch worker returned invalid data");
-                }
+    pub fn fetch(&mut self, url: &Url, local_access: bool) -> Result<feed::Feed> {
+        let mut request = Vec::with_capacity(url.as_str().len() + 1);
+        request.push(u8::from(local_access));
+        request.extend_from_slice(url.as_str().as_bytes());
+        let reply = self.request(&request, SUPERVISOR_TIMEOUT)?;
+        match serde_json::from_slice::<Reply>(&reply)
+            .context("Invalid data from the fetch worker")?
+        {
+            Reply::Feed(feed) => {
+                feed.validate()
+                    .context("Fetch worker returned invalid data")?;
                 Ok(feed)
             }
-            Ok(Reply::Error(message)) if message.len() <= 384 => {
+            Reply::Error(message) if message.len() <= 384 => {
                 bail!("{}", feed::clean_title(&message))
             }
-            Ok(_) => {
-                self.stop();
-                bail!("Fetch worker returned an unexpected response");
-            }
-            Err(error) => {
-                self.stop();
-                Err(error)
-            }
+            _ => bail!("Fetch worker returned an unexpected response"),
         }
     }
 
-    fn receive(&mut self, timeout: Duration) -> Result<Reply> {
+    fn request(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        ensure!(
+            self.usable,
+            "Fetch service stopped. Restart Plain RSS to fetch again."
+        );
+        ensure!(request.len() <= MAX_REQUEST, "Fetch request is too large");
+        let result = write_message(&mut self.input, request)
+            .context("Sending URL to the fetch process")
+            .and_then(|()| self.receive(timeout));
+        if result.is_err() {
+            self.stop();
+        }
+        result
+    }
+
+    fn receive(&mut self, timeout: Duration) -> Result<Vec<u8>> {
         let source = TimedPipe {
             descriptor: self.output.as_raw_fd(),
             input: &mut self.output,
             deadline: Instant::now() + timeout,
         };
-        let message = read_message(source, MAX_REPLY)
-            .context("Reading the isolated fetch worker")?
-            .context("Isolated fetch worker stopped")?;
-        serde_json::from_slice(&message).context("Invalid response from the fetch worker")
+        read_message(source, MAX_REPLY)
+            .context("Reading the isolated fetch process")?
+            .context("Isolated fetch process stopped")
     }
 
     fn stop(&mut self) {

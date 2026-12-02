@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use simple_dns::rdata::RData;
 use simple_dns::{
@@ -12,7 +12,7 @@ use simple_dns::{
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PACKET: usize = 4096;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SystemDns {
     servers: Vec<SocketAddr>,
     hosts: HashMap<String, Vec<IpAddr>>,
@@ -60,7 +60,7 @@ impl SystemDns {
         Self { servers, hosts }
     }
 
-    pub fn resolve(&self, host: &str) -> Vec<IpAddr> {
+    pub fn resolve(&self, host: &str, deadline: Instant) -> Vec<IpAddr> {
         let host = host.trim_matches(['[', ']']).trim_end_matches('.');
         if let Ok(ip) = host.parse() {
             return vec![ip];
@@ -76,22 +76,37 @@ impl SystemDns {
         };
         let mut addresses = Vec::new();
         for server in &self.servers {
-            let ipv4 = lookup(*server, &name, TYPE::A);
-            if let Ok(mut result) = ipv4 {
-                addresses.append(&mut result);
-                if let Ok(mut result) = lookup(*server, &name, TYPE::AAAA) {
+            for kind in [TYPE::A, TYPE::AAAA] {
+                if Instant::now() >= deadline {
+                    return addresses;
+                }
+                if let Ok(mut result) = lookup(*server, &name, kind, deadline) {
                     addresses.append(&mut result);
                 }
-                if !addresses.is_empty() {
-                    break;
-                }
+            }
+            if !addresses.is_empty() {
+                break;
             }
         }
         addresses
     }
 }
 
-fn lookup(server: SocketAddr, name: &Name<'_>, kind: TYPE) -> io::Result<Vec<IpAddr>> {
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(Instant::now());
+    if time.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "DNS timed out"));
+    }
+    Ok(time.min(TIMEOUT))
+}
+
+fn lookup(
+    server: SocketAddr,
+    name: &Name<'_>,
+    kind: TYPE,
+    overall_deadline: Instant,
+) -> io::Result<Vec<IpAddr>> {
+    let deadline = overall_deadline.min(Instant::now() + TIMEOUT);
     let mut random = [0; 2];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     let id = u16::from_ne_bytes(random);
@@ -111,10 +126,10 @@ fn lookup(server: SocketAddr, name: &Name<'_>, kind: TYPE) -> io::Result<Vec<IpA
         "[::]:0"
     };
     let socket = UdpSocket::bind(source)?;
-    socket.set_read_timeout(Some(TIMEOUT))?;
-    socket.set_write_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(remaining(deadline)?))?;
     socket.connect(server)?;
     socket.send(&bytes)?;
+    socket.set_read_timeout(Some(remaining(deadline)?))?;
     let mut buffer = [0; MAX_PACKET];
     let length = socket.recv(&mut buffer)?;
     let mut response = &buffer[..length];
@@ -125,29 +140,41 @@ fn lookup(server: SocketAddr, name: &Name<'_>, kind: TYPE) -> io::Result<Vec<IpA
     }
     let tcp;
     if header_buffer::has_flags(response, PacketFlag::TRUNCATION).unwrap_or(false) {
-        tcp = tcp_query(server, &bytes)?;
+        tcp = tcp_query(server, &bytes, deadline)?;
         response = &tcp;
     }
     parse_response(response, &query, kind)
 }
 
-fn tcp_query(server: SocketAddr, message: &[u8]) -> io::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect_timeout(&server, TIMEOUT)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+fn tcp_query(server: SocketAddr, message: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server, remaining(deadline)?)?;
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
     let mut frame = Vec::with_capacity(message.len() + 2);
     frame.extend((message.len() as u16).to_be_bytes());
     frame.extend(message);
     stream.write_all(&frame)?;
     let mut length = [0; 2];
-    stream.read_exact(&mut length)?;
+    read_exact(&mut stream, &mut length, deadline)?;
     let length = u16::from_be_bytes(length) as usize;
     if length > MAX_PACKET {
         return Err(invalid_response());
     }
     let mut buffer = vec![0; length];
-    stream.read_exact(&mut buffer)?;
+    read_exact(&mut stream, &mut buffer, deadline)?;
     Ok(buffer)
+}
+
+fn read_exact(stream: &mut TcpStream, mut buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buffer.is_empty() {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(buffer) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(bytes) => buffer = &mut buffer[bytes..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn invalid_response() -> io::Error {

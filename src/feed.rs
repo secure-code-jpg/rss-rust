@@ -1,11 +1,15 @@
+use std::fs::File;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use quick_xml::{Reader, events::Event};
 use serde::{Deserialize, Serialize};
+use ureq::http::{StatusCode, Uri, header::LOCATION};
+use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 
 use crate::dns::SystemDns;
@@ -291,14 +295,6 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
     Ok(feed)
 }
 
-#[derive(Debug)]
-struct BlockingDns {
-    // A user can subscribe directly to a private feed. Public feeds and their redirects
-    // cannot reach private addresses even when an untrusted DNS server returns one.
-    local_origin: Option<(String, u16)>,
-    dns: Arc<SystemDns>,
-}
-
 fn public_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
@@ -331,64 +327,15 @@ fn public_ip(address: IpAddr) -> bool {
     }
 }
 
-fn local_origin(url: &Url) -> Option<(String, u16)> {
-    let host = url.host()?;
-    let local = match host {
-        Host::Ipv4(address) => !public_ip(address.into()) && !address.is_link_local(),
-        Host::Ipv6(address) => !public_ip(address.into()) && !address.is_unicast_link_local(),
-        Host::Domain(name) => {
-            matches!(name, "localhost" | "localhost.")
-                || name.ends_with(".local")
-                || name.ends_with(".home.arpa")
+pub fn local_candidate(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(address)) => local_ip(address.into()),
+        Some(Host::Ipv6(address)) => local_ip(address.into()),
+        Some(Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            name == "localhost" || name.ends_with(".local") || name.ends_with(".home.arpa")
         }
-    };
-    if !local {
-        return None;
-    }
-    Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
-}
-
-impl Resolver for BlockingDns {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        _: &ureq::config::Config,
-        _: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let scheme = uri.scheme().ok_or(ureq::Error::HostNotFound)?;
-        let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
-        if !matches!(scheme.as_str(), "http" | "https") || authority.as_str().contains('@') {
-            return Err(ureq::Error::HostNotFound);
-        }
-        let port = authority
-            .port_u16()
-            .unwrap_or(if scheme == &ureq::http::uri::Scheme::HTTPS {
-                443
-            } else {
-                80
-            });
-        let explicit_local = self
-            .local_origin
-            .as_ref()
-            .is_some_and(|(host, origin_port)| {
-                host.eq_ignore_ascii_case(authority.host()) && *origin_port == port
-            });
-        let mut result = self.empty();
-        // The parent enforces the deadline and can kill this process during a stuck DNS lookup.
-        for address in self
-            .dns
-            .resolve(authority.host())
-            .into_iter()
-            .filter(|address| public_ip(*address) || (explicit_local && local_ip(*address)))
-            .take(16)
-        {
-            result.push(SocketAddr::new(address, port));
-        }
-        if result.is_empty() {
-            Err(ureq::Error::HostNotFound)
-        } else {
-            Ok(result)
-        }
+        None => false,
     }
 }
 
@@ -402,40 +349,213 @@ fn local_ip(address: IpAddr) -> bool {
     }
 }
 
-pub fn fetch(url: &Url, dns: Arc<SystemDns>) -> Result<Feed> {
-    let config = ureq::Agent::config_builder()
-        .proxy(None)
-        .https_only(url.scheme() == "https")
-        .max_redirects(4)
-        .max_response_header_size(48 * 1024)
-        .max_idle_connections(0)
-        .timeout_global(Some(Duration::from_secs(22)))
-        .timeout_connect(Some(Duration::from_secs(8)))
-        .user_agent("Plain RSS/0.1")
-        .build();
-    let agent = ureq::Agent::with_parts(
-        config,
-        DefaultConnector::default(),
-        BlockingDns {
-            local_origin: local_origin(url),
-            dns,
-        },
-    );
-    let mut response = agent
-        .get(url.as_str())
-        .header(
-            "Accept",
-            "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1",
-        )
-        .call()
-        .context("Fetching feed")?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_FEED_BYTES)
-        .read_to_vec()
-        .context("Reading feed response")?;
-    parse(&bytes, url)
+pub struct Network {
+    dns: Arc<SystemDns>,
+    proxy: Option<ureq::Proxy>,
+    tls: TlsConfig,
+}
+
+impl Network {
+    pub fn load() -> Self {
+        let proxy = ureq::Proxy::try_from_env().filter(|proxy| {
+            matches!(
+                proxy.protocol(),
+                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+            )
+        });
+        Self {
+            dns: Arc::new(SystemDns::load()),
+            proxy,
+            tls: load_tls(),
+        }
+    }
+
+    pub fn fetch(&self, original: &Url, local_access: bool) -> Result<Feed> {
+        let deadline = Instant::now() + Duration::from_secs(22);
+        let mut url = original.clone();
+        for hop in 0..=4 {
+            ensure!(
+                original.scheme() != "https" || url.scheme() == "https",
+                "HTTPS feed attempted to redirect to HTTP"
+            );
+
+            let allow_local =
+                local_access && local_candidate(original) && url.origin() == original.origin();
+            ensure!(
+                !local_candidate(&url) || allow_local,
+                "This local feed requires approval"
+            );
+            let host = url.host_str().context("Feed URL has no host")?;
+            let port = url
+                .port_or_known_default()
+                .context("Feed URL has no port")?;
+            let lookup_deadline = deadline.min(Instant::now() + Duration::from_secs(6));
+            let addresses: Vec<SocketAddr> = self
+                .dns
+                .resolve(host, lookup_deadline)
+                .into_iter()
+                .filter(|address| public_ip(*address) || (allow_local && local_ip(*address)))
+                .take(16)
+                .map(|address| SocketAddr::new(address, port))
+                .collect();
+            ensure!(
+                !addresses.is_empty(),
+                "No permitted network address for {host}"
+            );
+
+            let uri: Uri = url.as_str().parse().context("Invalid HTTP feed URL")?;
+            // Local feeds are always contacted directly, so their URLs stay off a proxy.
+            let proxy = self
+                .proxy
+                .as_ref()
+                .filter(|proxy| !allow_local && !proxy.is_no_proxy(&uri))
+                .cloned();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "Feed request timed out");
+            let config = ureq::Agent::config_builder()
+                .proxy(proxy.clone())
+                .tls_config(self.tls.clone())
+                .https_only(url.scheme() == "https" && proxy.is_none())
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .max_response_header_size(48 * 1024)
+                .max_idle_connections(0)
+                .timeout_global(Some(remaining))
+                .timeout_connect(Some(Duration::from_secs(8)))
+                .user_agent(concat!("Plain RSS/", env!("CARGO_PKG_VERSION")))
+                .build();
+            let agent = ureq::Agent::with_parts(
+                config,
+                DefaultConnector::default(),
+                RequestResolver {
+                    addresses,
+                    proxy,
+                    dns: self.dns.clone(),
+                    deadline,
+                },
+            );
+            let mut response = agent
+                .get(uri)
+                .header(
+                    "Accept",
+                    "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1",
+                )
+                .call()
+                .context("Fetching feed")?;
+            if matches!(
+                response.status(),
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                ensure!(hop < 4, "Too many feed redirects");
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .context("Redirect has no destination")?;
+                let next = url
+                    .join(location.to_str()?)
+                    .context("Invalid feed redirect")?;
+                url = crate::store::feed_url(next.as_str())?;
+                continue;
+            }
+
+            ensure!(
+                response.status().is_success(),
+                "Feed returned HTTP {}",
+                response.status()
+            );
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_FEED_BYTES)
+                .read_to_vec()
+                .context("Reading feed response")?;
+            drop(response);
+            drop(agent);
+            crate::sandbox::restrict_parser_network()?;
+            return parse(&bytes, &url);
+        }
+        unreachable!("the redirect limit is enforced in the loop")
+    }
+}
+
+fn load_tls() -> TlsConfig {
+    // Certificates are read at worker startup, before the file-open syscall filter.
+    let requested = std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from);
+    let system = [
+        std::path::PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        std::path::PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
+    ];
+    for path in requested.into_iter().chain(system) {
+        let Ok(file) = File::open(path) else { continue };
+        let mut pem = Vec::new();
+        if file.take(1024 * 1024 + 1).read_to_end(&mut pem).is_err() || pem.len() > 1024 * 1024 {
+            continue;
+        }
+        let certs: Vec<_> = parse_pem(&pem)
+            .filter_map(|item| match item {
+                Ok(PemItem::Certificate(cert)) => Some(cert),
+                _ => None,
+            })
+            .collect();
+        if !certs.is_empty() {
+            return TlsConfig::builder()
+                .root_certs(RootCerts::from(certs))
+                .build();
+        }
+    }
+    TlsConfig::default()
+}
+
+#[derive(Debug)]
+struct RequestResolver {
+    addresses: Vec<SocketAddr>,
+    proxy: Option<ureq::Proxy>,
+    dns: Arc<SystemDns>,
+    deadline: Instant,
+}
+
+impl Resolver for RequestResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut result = self.empty();
+        if let Some(proxy) = &self.proxy
+            && proxy.uri().scheme() == uri.scheme()
+            && proxy.uri().authority() == uri.authority()
+        {
+            let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
+            let fallback_port = if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                80
+            };
+            let port = uri.port_u16().unwrap_or(fallback_port);
+            let budget = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(*timeout.after);
+            let deadline = Instant::now() + budget;
+            for address in self.dns.resolve(host, deadline).into_iter().take(16) {
+                result.push(SocketAddr::new(address, port));
+            }
+        } else {
+            for address in &self.addresses {
+                result.push(*address);
+            }
+        }
+        if result.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(result)
+        }
+    }
 }
 
 #[cfg(test)]
