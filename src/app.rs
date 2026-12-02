@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use egui::{Color32, Label, RichText, ScrollArea, TextEdit, TextWrapMode};
+use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -12,10 +14,24 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Theme, Window, WindowId};
 
-use crate::feed::Article;
+use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::render::Painter;
 use crate::store::{self, Store, Subscription};
 use crate::worker::Client;
+
+const MAX_UNDO: usize = 5;
+
+enum Deletion {
+    Articles {
+        url: Url,
+        deleted: Vec<DeletedArticle>,
+    },
+    Feed {
+        index: usize,
+        subscription: Subscription,
+        cache: CachedFeed,
+    },
+}
 
 enum Notification {
     Repaint(Instant),
@@ -58,9 +74,11 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
         proxy,
         store,
         subscriptions,
-        articles: Vec::new(),
+        cache: CachedFeed::default(),
         selected_feed: None,
         selected_article: None,
+        bulk_selection: None,
+        undo: VecDeque::new(),
         new_url: String::new(),
         busy: false,
         stop_fetch: None,
@@ -85,9 +103,11 @@ struct Reader {
     proxy: EventLoopProxy<Notification>,
     store: Store,
     subscriptions: Vec<Subscription>,
-    articles: Vec<Article>,
+    cache: CachedFeed,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
+    bulk_selection: Option<BTreeSet<usize>>,
+    undo: VecDeque<Deletion>,
     new_url: String,
     busy: bool,
     stop_fetch: Option<Arc<AtomicBool>>,
@@ -98,14 +118,15 @@ struct Reader {
 impl Reader {
     fn select_feed(&mut self, index: usize) {
         self.selected_feed = Some(index);
-        self.articles = match self.store.articles(&self.subscriptions[index].url) {
-            Ok(articles) => articles,
+        self.cache = match self.store.load_cache(&self.subscriptions[index].url) {
+            Ok(cache) => cache,
             Err(error) => {
                 self.status = Some(format!("Could not read the article cache · {error:#}"));
-                Vec::new()
+                CachedFeed::default()
             }
         };
-        self.selected_article = (!self.articles.is_empty()).then_some(0);
+        self.selected_article = None;
+        self.bulk_selection = None;
     }
 
     fn apply_subscriptions(&mut self, feeds: Vec<Subscription>) -> Result<()> {
@@ -140,17 +161,131 @@ impl Reader {
 
     fn remove(&mut self, index: usize) -> Result<()> {
         let mut feeds = self.subscriptions.clone();
-        let removed = feeds.remove(index);
-        self.apply_subscriptions(feeds)?;
-        self.store.remove_feed(&removed.url);
-        self.status = Some("Feed removed".to_owned());
+        let subscription = feeds.remove(index);
+        let cache = self.store.load_cache(&subscription.url)?;
+        self.store.remove_cache(&subscription.url)?;
+        if let Err(error) = self.apply_subscriptions(feeds) {
+            self.save_cache(&subscription.url, &cache)
+                .context("Restoring articles after the feed removal failed")?;
+            return Err(error);
+        }
+        self.remember(Deletion::Feed {
+            index,
+            subscription,
+            cache,
+        });
         if self.subscriptions.is_empty() {
             self.selected_feed = None;
             self.selected_article = None;
-            self.articles.clear();
+            self.bulk_selection = None;
+            self.cache = CachedFeed::default();
         } else {
             self.select_feed(index.min(self.subscriptions.len() - 1));
         }
+        self.status = Some("Feed removed · Ctrl+Z to undo".to_owned());
+        Ok(())
+    }
+
+    fn save_cache(&self, url: &Url, cache: &CachedFeed) -> Result<()> {
+        self.store.cache_writer()?.save_cached(url, cache)
+    }
+
+    fn remember(&mut self, deletion: Deletion) {
+        if self.undo.len() == MAX_UNDO {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(deletion);
+    }
+
+    fn delete_articles(&mut self, indices: &BTreeSet<usize>) -> Result<()> {
+        let index = self.selected_feed.context("Select a feed first")?;
+        let url = self.subscriptions[index].url.clone();
+        let mut cache = self.cache.clone();
+        let deleted = cache.delete(indices)?;
+        self.save_cache(&url, &cache)?;
+        self.remember(Deletion::Articles { url, deleted });
+        self.cache = cache;
+        self.selected_article = None;
+        self.bulk_selection = None;
+        self.status = Some(format!(
+            "Deleted {} · Ctrl+Z to undo",
+            if indices.len() == 1 {
+                "1 article".to_owned()
+            } else {
+                format!("{} articles", indices.len())
+            }
+        ));
+        Ok(())
+    }
+
+    fn undo_deletion(&mut self) -> Result<()> {
+        let Some(deletion) = self.undo.pop_back() else {
+            return Ok(());
+        };
+        if let Err(error) = self.restore(&deletion) {
+            self.undo.push_back(deletion);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, deletion: &Deletion) -> Result<()> {
+        match deletion {
+            Deletion::Articles { url, deleted } => {
+                let index = self
+                    .subscriptions
+                    .iter()
+                    .position(|feed| &feed.url == url)
+                    .context("Resubscribe to this feed to restore its articles")?;
+                let mut cache = self.store.load_cache(url)?;
+                cache.restore(deleted);
+                self.save_cache(url, &cache)?;
+                self.select_feed(index);
+                self.status = Some("Article deletion undone".to_owned());
+            }
+            Deletion::Feed {
+                index,
+                subscription,
+                cache,
+            } => {
+                let url = &subscription.url;
+                if let Some(existing) = self.subscriptions.iter().position(|feed| &feed.url == url)
+                {
+                    let current = self.store.load_cache(url)?;
+                    if !current.has_history() && current.articles.is_empty() {
+                        self.save_cache(url, cache)?;
+                    }
+                    self.select_feed(existing);
+                } else {
+                    ensure!(
+                        self.subscriptions.len() < store::MAX_FEEDS,
+                        "Subscription limit reached"
+                    );
+                    let mut feeds = self.subscriptions.clone();
+                    let index = (*index).min(feeds.len());
+                    feeds.insert(index, subscription.clone());
+                    self.save_cache(url, cache)?;
+                    if let Err(error) = self.apply_subscriptions(feeds) {
+                        self.store
+                            .remove_cache(url)
+                            .context("Removing articles after restoring the feed failed")?;
+                        return Err(error);
+                    }
+                    self.select_feed(index);
+                }
+                self.status = Some("Feed restored".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_read(&mut self, article: usize, read: bool) -> Result<()> {
+        let index = self.selected_feed.context("Select a feed first")?;
+        let url = &self.subscriptions[index].url;
+        let mut cache = self.cache.clone();
+        cache.mark_read(article, read);
+        self.save_cache(url, &cache)?;
+        self.cache = cache;
         Ok(())
     }
 
@@ -284,8 +419,9 @@ impl Reader {
                     .map_err(|error| anyhow::anyhow!("Could not open article cache: {error:#}"))
                     .and_then(|cache| {
                         let feed = client.fetch(&subscription.url, subscription.local_access)?;
-                        cache.save_feed(&subscription.url, &feed)?;
-                        Ok(feed.title)
+                        let title = feed.title.clone();
+                        cache.save_feed(&subscription.url, feed)?;
+                        Ok(title)
                     });
                 match result {
                     Ok(title) => {
@@ -375,7 +511,16 @@ impl Reader {
                     }
                 }
                 if let Some(index) = self.selected_feed {
+                    let article_id = self
+                        .selected_article
+                        .map(|article| self.cache.articles[article].id.clone());
                     self.select_feed(index);
+                    self.selected_article = article_id.and_then(|id| {
+                        self.cache
+                            .articles
+                            .iter()
+                            .position(|article| article.id == id)
+                    });
                 }
                 Ok(status)
             }
@@ -385,6 +530,7 @@ impl Reader {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, window: &Arc<Window>) {
+        let mut editing_url = false;
         egui::Panel::top("toolbar").show(root, |ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -394,6 +540,7 @@ impl Reader {
                             .desired_width(220.0)
                             .char_limit(store::MAX_URL),
                     );
+                    editing_url = field.has_focus();
                     let submit = ui
                         .add_enabled(!self.new_url.trim().is_empty(), egui::Button::new("Add"))
                         .clicked()
@@ -431,6 +578,14 @@ impl Reader {
                     if ui.button("Export XML").clicked() {
                         self.file_dialog(window.clone(), false);
                     }
+                    if ui
+                        .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo deletion"))
+                        .on_hover_text("Ctrl+Z")
+                        .clicked()
+                        && let Err(error) = self.undo_deletion()
+                    {
+                        self.status = Some(format!("{error:#}"));
+                    }
                 });
             });
             if let Some(stop) = &self.stop_fetch
@@ -445,6 +600,13 @@ impl Reader {
                 self.status = Some("Stopping after the current feed…".to_owned());
             }
         });
+        if !self.busy
+            && !editing_url
+            && root.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Z))
+            && let Err(error) = self.undo_deletion()
+        {
+            self.status = Some(format!("{error:#}"));
+        }
 
         if let Some(status) = &self.status {
             egui::Panel::bottom("status").show(root, |ui| {
@@ -521,26 +683,54 @@ impl Reader {
                 ui.label("Add a feed URL or import a subscription list.");
                 return;
             };
-            if self.articles.is_empty() {
-                ui.label("No articles cached. Select Fetch to load this feed.");
+            if self.cache.articles.is_empty() {
+                ui.label("No articles cached. Select Fetch selected to update this feed.");
                 return;
             }
+            ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
+            let mut opened = None;
             let max_list = (ui.available_height() * 0.32).clamp(72.0, 164.0);
             ScrollArea::vertical()
                 .id_salt(("headlines", feed_index))
                 .max_height(max_list)
                 .auto_shrink([false, true])
-                .show_rows(ui, 24.0, self.articles.len(), |ui, rows| {
+                .show_rows(ui, 24.0, self.cache.articles.len(), |ui, rows| {
                     for index in rows {
-                        let article = &self.articles[index];
-                        if row(ui, &article.title, Some(index) == self.selected_article).clicked() {
-                            self.selected_article = Some(index);
-                        }
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            let article = &self.cache.articles[index];
+                            let state = match self.cache.status(index) {
+                                Status::New => "New",
+                                Status::Unread => "Unread",
+                                Status::Read => "Read",
+                            };
+                            let label = format!("{state} · {}", article.title);
+                            let selected = self.bulk_selection.as_ref().map_or_else(
+                                || Some(index) == self.selected_article,
+                                |indices| indices.contains(&index),
+                            );
+                            if row(ui, &label, selected).clicked() {
+                                if let Some(indices) = self.bulk_selection.as_mut() {
+                                    if !indices.remove(&index) {
+                                        indices.insert(index);
+                                    }
+                                } else {
+                                    opened = Some(index);
+                                }
+                            }
+                        });
                     }
                 });
+            if let Some(index) = opened {
+                self.selected_article = Some(index);
+                if !matches!(self.cache.status(index), Status::Read)
+                    && let Err(error) = self.mark_read(index, true)
+                {
+                    self.status = Some(format!("{error:#}"));
+                }
+            }
             ui.separator();
             if let Some(index) = self.selected_article {
-                let article = &self.articles[index];
+                let article = &self.cache.articles[index];
                 ScrollArea::vertical()
                     .id_salt(("article", feed_index, index))
                     .show(ui, |ui| {
@@ -557,8 +747,55 @@ impl Reader {
                             ui.add(Label::new(&article.text).wrap().selectable(true));
                         }
                     });
+            } else {
+                ui.label("Select an article to read it.");
             }
         });
+    }
+
+    fn article_controls(&mut self, ui: &mut egui::Ui) {
+        let mut deleting = None;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(indices) = self.bulk_selection.as_mut() {
+                if ui.button("Select all").clicked() {
+                    indices.extend(0..self.cache.articles.len());
+                }
+                if ui
+                    .add_enabled(
+                        !indices.is_empty(),
+                        egui::Button::new(format!("Delete selected ({})", indices.len())),
+                    )
+                    .clicked()
+                {
+                    deleting = Some(indices.clone());
+                }
+                if ui.button("Cancel selection").clicked() {
+                    self.bulk_selection = None;
+                }
+            } else {
+                if ui.button("Select articles").clicked() {
+                    self.bulk_selection = Some(BTreeSet::new());
+                }
+                if let Some(index) = self.selected_article {
+                    if ui.button("Delete article").clicked() {
+                        deleting = Some(BTreeSet::from([index]));
+                    }
+                    let read = matches!(self.cache.status(index), Status::Read);
+                    if ui
+                        .button(if read { "Mark unread" } else { "Mark read" })
+                        .clicked()
+                        && let Err(error) = self.mark_read(index, !read)
+                    {
+                        self.status = Some(format!("{error:#}"));
+                    }
+                }
+            }
+        });
+        if let Some(indices) = deleting
+            && let Err(error) = self.delete_articles(&indices)
+        {
+            self.status = Some(format!("{error:#}"));
+        }
     }
 }
 

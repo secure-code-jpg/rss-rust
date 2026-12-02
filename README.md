@@ -6,30 +6,62 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 - To follow public Mastodon posts, paste a profile URL such as `https://mastodon.social/@Mastodon` or its `.rss` URL. Plain RSS uses the profile's RSS endpoint without visiting the profile page. Posts without a headline use a preview of the post text.
 - Stores subscriptions and up to 60 articles per feed in private app storage with a 64 MiB total article cache. The reader keeps the selected feed in memory and works offline with cached articles.
 - **Fetch selected** updates the current feed. **Fetch all** processes the list sequentially and can stop after the current feed. Only the feed itself is requested. Article links, images, enclosures, and other embedded media are ignored.
+- Articles show **New**, **Unread**, or **Read**. New means the article first appeared in the latest fetch. Opening an article marks it read. Use **Mark unread** to change it back. The most recent 1,024 article statuses per feed survive restarts and refetches.
+- Use **Delete article** for an open article. Choose **Select articles** to pick multiple rows, or **Select all** to delete all cached articles in the feed. **Remove** deletes the selected subscription and its cache. **Ctrl+Z** or **Undo deletion** restores the latest deletion. A bulk deletion counts as one action. The app keeps the latest five actions in memory until you quit.
+- Deleted article titles and text are removed from the cache. The app keeps an opaque identifier so the article stays gone on future fetches, with room for 8,192 saved deletions per feed. Feeds that supply neither an article ID nor a stable link use the displayed content as the identifier.
 
 ## Install on Fedora KDE
 
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.3-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-0.1.4-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
 The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on first install. KDE's desktop portal presents the system file picker for import and export.
 
-## Build from source
+## Build your own Flatpak on Fedora
 
-The app uses Rust 1.95 or newer and pins [the requested egui fork](https://github.com/storytold/egui) to an exact commit. For a native build, use `cargo build --release --locked`. You will need a Wayland session and the Wayland client, XKB, and D-Bus libraries to run the app with its file picker.
+1. Install the build tools. Use Cargo and Rust 1.95 or newer. `rustc --version` shows your current version.
 
-For a Flatpak build, install Flatpak and Flatpak Builder, configure the Flathub user remote, and run the packaging script. The script vendors the locked Cargo dependencies and builds offline inside the SDK once the dependencies and SDK are available.
+   ```sh
+   sudo dnf install flatpak flatpak-builder git cargo rust
+   ```
 
-```sh
-flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-./packaging/build-flatpak.sh
-```
+2. Clone the release you want to build and set up the Flatpak build runtime.
 
-Run `cargo test --locked` for the feed, XML, and process isolation checks. The release executable can also run `--check-sandbox`.
+   ```sh
+   git clone --branch v0.1.4 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
+   cd plain-rss
+   flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+   flatpak install --user flathub \
+     org.freedesktop.Platform//26.08 \
+     org.freedesktop.Sdk//26.08 \
+     org.freedesktop.Sdk.Extension.rust-stable//26.08
+   ```
+
+   You can also unpack `plain-rss-0.1.4-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
+
+3. Build the bundle, then install and launch it in a Plasma Wayland session.
+
+   ```sh
+   bundle="plain-rss-$(flatpak --default-arch).flatpak"
+   ./packaging/build-flatpak.sh "$bundle"
+   flatpak install --user "./$bundle"
+   flatpak run local.plainrss.Reader
+   ```
+
+   The build script copies the exact dependencies from `Cargo.lock` into a temporary staging directory and compiles inside the SDK with Cargo offline. Allow internet access to download the SDK and source crates. The resulting `.flatpak` is written to the project directory.
+
+4. Check the installed permissions and sandbox from the terminal.
+
+   ```sh
+   flatpak info --user --show-permissions local.plainrss.Reader
+   flatpak run local.plainrss.Reader --check-sandbox
+   ```
+
+For a native build, run `cargo build --release --locked` and launch in a Wayland session with the Wayland client, XKB, and D-Bus libraries available. Run `cargo test --locked` for the feed, XML, article cache, and process isolation checks. The lockfile pins the [requested egui fork](https://github.com/storytold/egui) to an exact commit.
 
 ## Isolation and resources
 

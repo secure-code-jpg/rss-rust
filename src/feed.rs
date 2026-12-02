@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
@@ -9,6 +10,7 @@ use flate2::read::MultiGzDecoder;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use quick_xml::{Reader, events::Event};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ureq::http::{
     StatusCode, Uri,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, LOCATION},
@@ -21,13 +23,15 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::{Host, Url};
 
 const MAX_FEED_BYTES: u64 = xml::MAX_BYTES as u64;
-const MAX_ARTICLES: usize = 60;
+pub const MAX_ARTICLES: usize = 60;
 const MAX_TITLE: usize = 384;
 const MAX_TEXT: usize = 12 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Article {
+    #[serde(default)]
+    pub id: String,
     pub title: String,
     pub date: Option<String>,
     pub text: String,
@@ -42,26 +46,62 @@ pub struct Feed {
 
 impl Feed {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.title.len() <= MAX_TITLE && plain(&self.title),
-            "Invalid feed title"
-        );
-        ensure!(self.articles.len() <= MAX_ARTICLES, "Too many articles");
-        for article in &self.articles {
-            ensure!(
-                article.title.len() <= MAX_TITLE
-                    && plain(&article.title)
-                    && article.text.len() <= MAX_TEXT
-                    && plain(&article.text)
-                    && article
-                        .date
-                        .as_ref()
-                        .is_none_or(|date| date.len() <= 32 && plain(date)),
-                "Invalid article data"
-            );
-        }
-        Ok(())
+        validate_articles(&self.title, &self.articles)
     }
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl Article {
+    pub fn fingerprint(&self) -> String {
+        article_hash(&[
+            "content",
+            &self.title,
+            self.date.as_deref().unwrap_or(""),
+            &self.text,
+        ])
+    }
+}
+
+fn article_hash(fields: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for field in fields {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    let mut id = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut id, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    id
+}
+
+pub fn validate_articles(title: &str, articles: &[Article]) -> Result<()> {
+    ensure!(
+        title.len() <= MAX_TITLE && plain(title),
+        "Invalid feed title"
+    );
+    ensure!(articles.len() <= MAX_ARTICLES, "Too many articles");
+    for article in articles {
+        ensure!(
+            (article.id.is_empty() || valid_id(&article.id))
+                && article.title.len() <= MAX_TITLE
+                && plain(&article.title)
+                && article.text.len() <= MAX_TEXT
+                && plain(&article.text)
+                && article
+                    .date
+                    .as_ref()
+                    .is_none_or(|date| date.len() <= 32 && plain(date)),
+            "Invalid article data"
+        );
+    }
+    Ok(())
 }
 
 fn display_character(character: char) -> bool {
@@ -273,7 +313,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
     validate_xml(body.as_bytes())?;
     let parsed = feed_rs::parser::Builder::new()
         .base_uri(Some(url.as_str()))
-        // The text reader does not use article IDs.
+        // Missing IDs fall back to a stable article link or the displayed content.
         .id_generator(|_, _, _| String::new())
         .build()
         .parse(body.as_bytes())
@@ -284,6 +324,17 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
         .into_iter()
         .take(MAX_ARTICLES)
         .map(|entry| {
+            let id = if !entry.id.is_empty() {
+                article_hash(&["entry", &entry.id])
+            } else if let Some(link) = entry
+                .links
+                .iter()
+                .find(|link| link.rel.as_deref().is_none_or(|rel| rel == "alternate"))
+            {
+                article_hash(&["link", &link.href])
+            } else {
+                String::new()
+            };
             let title = entry.title.as_ref().map(feed_title).unwrap_or_default();
             let date = entry
                 .published
@@ -312,7 +363,16 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
             } else {
                 title
             };
-            Article { title, date, text }
+            let mut article = Article {
+                id,
+                title,
+                date,
+                text,
+            };
+            if article.id.is_empty() {
+                article.id = article.fingerprint();
+            }
+            article
         })
         .collect();
     let feed = Feed { title, articles };

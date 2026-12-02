@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::feed::{Article, Feed, clean_title, profile_feed_url};
+use crate::articles::CachedFeed;
+use crate::feed::{Feed, clean_title, profile_feed_url};
 use crate::{worker::Client, xml};
 
 pub const MAX_FEEDS: usize = 1_000;
@@ -324,21 +325,36 @@ impl Store {
         self.directory.join("articles").join(name)
     }
 
-    pub fn articles(&self, url: &Url) -> Result<Vec<Article>> {
-        let path = self.article_path(url);
-        let file = match File::open(path) {
+    pub fn load_cache(&self, url: &Url) -> Result<CachedFeed> {
+        Self::read_cache(&self.article_path(url))
+    }
+
+    fn read_cache(path: &Path) -> Result<CachedFeed> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+        {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(CachedFeed::default());
+            }
             Err(error) => return Err(error.into()),
         };
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= MAX_ARTICLE_FILE,
+            "Invalid article cache file"
+        );
         let mut reader = std::io::BufReader::new(file.take(MAX_ARTICLE_FILE + 1));
-        let feed = serde_json::from_reader::<_, Feed>(&mut reader)?;
+        let mut feed: CachedFeed = serde_json::from_reader(&mut reader)?;
         feed.validate()?;
         ensure!(
             reader.fill_buf()?.is_empty(),
             "Unexpected data in article cache"
         );
-        Ok(feed.articles)
+        feed.migrate();
+        Ok(feed)
     }
 
     pub fn cache_writer(&self) -> Result<CacheWriter<'_>> {
@@ -376,8 +392,8 @@ impl Store {
         })
     }
 
-    pub fn remove_feed(&self, url: &Url) {
-        let _ = fs::remove_file(self.article_path(url));
+    pub fn remove_cache(&self, url: &Url) -> Result<()> {
+        remove_if_present(&self.article_path(url))
     }
 
     fn replace(&self, path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
@@ -390,6 +406,16 @@ impl Store {
     }
 }
 
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("Removing cached articles from {}", path.display()))
+        }
+    }
+}
+
 pub struct CacheWriter<'a> {
     store: &'a Store,
     files: VecDeque<(PathBuf, u64)>,
@@ -397,7 +423,14 @@ pub struct CacheWriter<'a> {
 }
 
 impl CacheWriter<'_> {
-    pub fn save_feed(&mut self, url: &Url, feed: &Feed) -> Result<()> {
+    pub fn save_feed(&mut self, url: &Url, feed: Feed) -> Result<()> {
+        let mut cached = self.store.load_cache(url)?;
+        cached.refresh(feed);
+        self.save_cached(url, &cached)
+    }
+
+    pub fn save_cached(&mut self, url: &Url, feed: &CachedFeed) -> Result<()> {
+        feed.validate()?;
         let path = self.store.article_path(url);
         let data = serde_json::to_vec(feed)?;
         let size = data.len() as u64;
@@ -411,20 +444,32 @@ impl CacheWriter<'_> {
             .find(|(file, _)| file == &path)
             .map_or(0, |(_, size)| *size);
 
+        let mut index = 0;
         while self.bytes.saturating_sub(previous).saturating_add(size) > MAX_ARTICLE_CACHE {
-            let index = self
-                .files
-                .iter()
-                .position(|(file, _)| file != &path)
-                .context("Article cache is full")?;
-            let (old_path, old_size) = &self.files[index];
-            match fs::remove_file(old_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("making room in the article cache"),
+            let (old_path, old_size) = self.files.get(index).context("Article cache is full")?;
+            if old_path == &path {
+                index += 1;
+                continue;
             }
-            self.bytes = self.bytes.saturating_sub(*old_size);
-            self.files.remove(index);
+            let mut older = Store::read_cache(old_path)?;
+            if older.has_history() {
+                if !older.articles.is_empty() {
+                    older.articles.clear();
+                    let metadata = serde_json::to_vec(&older)?;
+                    let metadata_size = metadata.len() as u64;
+                    if metadata_size < *old_size {
+                        self.store
+                            .replace(old_path, |file| Ok(file.write_all(&metadata)?))?;
+                        self.bytes -= old_size - metadata_size;
+                        self.files[index].1 = metadata_size;
+                    }
+                }
+                index += 1;
+            } else {
+                remove_if_present(old_path)?;
+                self.bytes = self.bytes.saturating_sub(*old_size);
+                self.files.remove(index);
+            }
         }
 
         self.store
@@ -515,16 +560,75 @@ mod tests {
         };
         let old_url = feed_url("https://old.example/rss")?;
         let old_path = store.article_path(&old_url);
-        File::create(&old_path)?.set_len(MAX_ARTICLE_CACHE)?;
+        let mut writer = store.cache_writer()?;
+        writer.save_feed(
+            &old_url,
+            Feed {
+                title: "Older".to_owned(),
+                articles: vec![crate::feed::Article {
+                    id: "1".repeat(64),
+                    title: "Older article".to_owned(),
+                    date: None,
+                    text: "Cached text".to_owned(),
+                }],
+            },
+        )?;
+        writer.bytes = MAX_ARTICLE_CACHE;
         let current = feed_url("https://example.org/rss")?;
         let feed = Feed {
             title: "Current".to_owned(),
             articles: vec![],
         };
 
-        store.cache_writer()?.save_feed(&current, &feed)?;
-        assert!(!old_path.try_exists()?);
+        writer.save_feed(&current, feed)?;
+        assert!(old_path.try_exists()?);
+        let older = store.load_cache(&old_url)?;
+        assert!(older.articles.is_empty());
+        assert!(older.has_history());
         assert!(store.article_path(&current).try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_removes_article_text_on_disk_and_survives_refresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().to_path_buf();
+        fs::create_dir(directory.join("articles"))?;
+        let store = Store {
+            _lock: Arc::new(File::create(directory.join("lock"))?),
+            directory,
+        };
+        let url = feed_url("https://example.org/rss")?;
+        let article = crate::feed::Article {
+            id: "2".repeat(64),
+            title: "Remove this headline".to_owned(),
+            date: None,
+            text: "Remove this article transcript".to_owned(),
+        };
+        let incoming = || Feed {
+            title: "Example".to_owned(),
+            articles: vec![article.clone()],
+        };
+        let mut writer = store.cache_writer()?;
+        writer.save_feed(&url, incoming())?;
+        let mut cache = store.load_cache(&url)?;
+        assert!(matches!(cache.status(0), crate::articles::Status::New));
+        cache.mark_read(0, true);
+        writer.save_cached(&url, &cache)?;
+        writer.save_feed(&url, incoming())?;
+        let mut cache = store.load_cache(&url)?;
+        assert!(matches!(cache.status(0), crate::articles::Status::Read));
+        let deleted = cache.delete(&std::collections::BTreeSet::from([0]))?;
+        writer.save_cached(&url, &cache)?;
+        assert!(!fs::read_to_string(store.article_path(&url))?.contains("Remove this"));
+        writer.save_feed(&url, incoming())?;
+        let mut cache = store.load_cache(&url)?;
+        assert!(cache.articles.is_empty());
+        cache.restore(&deleted);
+        writer.save_cached(&url, &cache)?;
+        let restored = store.load_cache(&url)?;
+        assert!(matches!(restored.status(0), crate::articles::Status::Read));
+        assert_eq!(restored.articles[0].text, article.text);
         Ok(())
     }
 
