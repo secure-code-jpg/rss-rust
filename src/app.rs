@@ -19,7 +19,7 @@ use crate::worker::Client;
 
 enum Notification {
     Repaint(Instant),
-    Import(Result<Option<Vec<Subscription>>>),
+    Import(Client, Result<Option<Vec<Subscription>>>),
     Export(Result<bool>),
     FetchProgress(String),
     Fetch(Box<FetchReport>),
@@ -35,10 +35,10 @@ struct FetchReport {
     first_error: Option<String>,
 }
 
-pub fn run(client: Result<Client>) -> Result<()> {
+pub fn run(mut client: Result<Client>) -> Result<()> {
     let store = Store::open()?;
     let subscriptions = store
-        .subscriptions()
+        .subscriptions(client.as_mut().ok())
         .context("Reading saved subscriptions")?;
     let event_loop = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -199,6 +199,14 @@ impl Reader {
         if self.busy {
             return;
         }
+        let client = if importing {
+            let Some(client) = self.client.take() else {
+                return;
+            };
+            Some(client)
+        } else {
+            None
+        };
         self.busy = true;
         self.status = None;
         let proxy = self.proxy.clone();
@@ -211,9 +219,13 @@ impl Reader {
             let dialog = rfd::FileDialog::new()
                 .set_parent(&*window)
                 .add_filter("Subscription XML", &["xml", "opml"]);
-            let notification = if importing {
-                let path = dialog.set_title("Import subscriptions").pick_file();
-                Notification::Import(path.map(|path| store::read_opml(&path)).transpose())
+            let notification = if let Some(mut client) = client {
+                let result = dialog
+                    .set_title("Import subscriptions")
+                    .pick_file()
+                    .map(|path| client.import_opml(&store::read_opml_bytes(&path)?))
+                    .transpose();
+                Notification::Import(client, result)
             } else {
                 let path = dialog
                     .set_title("Export subscriptions")
@@ -317,12 +329,19 @@ impl Reader {
         }
         self.busy = false;
         let status = match notification {
-            Notification::Import(Ok(Some(feeds))) => self
-                .merge(feeds)
-                .map(|added| format!("Imported {added} subscriptions")),
+            Notification::Import(client, result) => {
+                self.client = client.is_usable().then_some(client);
+                match result {
+                    Ok(Some(feeds)) => self
+                        .merge(feeds)
+                        .map(|added| format!("Imported {added} subscriptions")),
+                    Ok(None) => return,
+                    Err(error) => Err(error),
+                }
+            }
             Notification::Export(Ok(true)) => Ok("Subscriptions exported".to_owned()),
-            Notification::Import(Ok(None)) | Notification::Export(Ok(false)) => return,
-            Notification::Import(Err(error)) | Notification::Export(Err(error)) => Err(error),
+            Notification::Export(Ok(false)) => return,
+            Notification::Export(Err(error)) => Err(error),
             Notification::Fetch(report) => {
                 let FetchReport {
                     client,
@@ -403,7 +422,10 @@ impl Reader {
                     {
                         self.fetch(None);
                     }
-                    if ui.button("Import XML").clicked() {
+                    if ui
+                        .add_enabled(self.client.is_some(), egui::Button::new("Import XML"))
+                        .clicked()
+                    {
                         self.file_dialog(window.clone(), true);
                     }
                     if ui.button("Export XML").clicked() {
@@ -450,6 +472,8 @@ impl Reader {
                 if let Some(index) = self.selected_feed {
                     let subscription = &self.subscriptions[index];
                     if crate::feed::local_candidate(&subscription.url) {
+                        ui.label(subscription.url.origin().ascii_serialization())
+                            .on_hover_text(subscription.url.as_str());
                         let approved = subscription.local_access;
                         let label = if approved {
                             "Block local feed"

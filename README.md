@@ -12,7 +12,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.2-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-0.1.3-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
@@ -37,7 +37,9 @@ The Flatpak asks for network access and a Wayland socket. File access is granted
 
 The GUI uses Unix sockets for Wayland and the desktop portal. A seccomp filter blocks it from creating IP sockets. On kernels with Landlock support for abstract Unix socket scoping, the GUI also gives up access to abstract host sockets. Run `--check-sandbox` to see which protections are available.
 
-Each feed uses a fresh process with a shared DNS and HTTP deadline. The worker loads resolver and certificate configuration before seccomp disables file access. It closes the transport and gives up networking before decompressing or parsing RSS or Atom. Feed downloads and decoded bodies are each limited to 4 MiB. The worker sends bounded plain-text records over a pipe. A failed or timed-out worker does not stop the rest of a batch. Feed and OPML parsing reject DTDs and limit the number of attributes on each element.
+Each feed uses a fresh process with a shared DNS and HTTP deadline. The worker loads resolver and certificate configuration before seccomp disables file access. It closes the transport and gives up networking before decompressing or parsing RSS or Atom. The GUI reads only the selected OPML file and sends its bytes to a separate worker with filesystem and network access disabled. The workers send bounded records over pipes with deadlines for writes and reads. A failed or timed-out fetch worker does not stop the rest of a batch.
+
+Downloads, decompressed feed bodies, and normalized XML are each limited to 4 MiB. Feed and OPML parsers work on UTF-8 after decoding the input, reject DTDs and misplaced XML declarations, and limit attributes on each element.
 
 HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. If an HTTP(S) proxy is configured in the environment, public feed requests respect that proxy and `NO_PROXY`. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback. The app checks destination addresses for each redirect. A configured proxy is trusted to resolve and route its requests.
 

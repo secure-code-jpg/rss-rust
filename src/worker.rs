@@ -8,10 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{feed, sandbox, store};
+use crate::{feed, sandbox, store, xml};
 
-const MAX_REPLY: usize = 2 * 1024 * 1024;
-const MAX_REQUEST: usize = store::MAX_URL + 1;
+const MAX_FEED_REPLY: usize = 2 * 1024 * 1024;
+const MAX_FETCH_REQUEST: usize = store::MAX_URL + 1;
+const MAX_IMPORT_REQUEST: usize = xml::MAX_BYTES + 1;
+const MAX_IMPORT_REPLY: usize = xml::MAX_BYTES;
+const IMPORT_OPML: u8 = 2;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(26);
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(32);
 const READY: &[u8] = b"\"Ready\"";
@@ -21,6 +24,7 @@ enum Reply {
     Ready,
     Error(String),
     Feed(feed::Feed),
+    Subscriptions(Vec<store::Subscription>),
 }
 
 fn read_message(mut source: impl Read, maximum: usize) -> io::Result<Option<Vec<u8>>> {
@@ -48,10 +52,8 @@ fn read_message(mut source: impl Read, maximum: usize) -> io::Result<Option<Vec<
 
 fn write_message(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
     let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
-    let mut frame = Vec::with_capacity(4 + bytes.len());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(bytes);
-    output.write_all(&frame)?;
+    output.write_all(&length.to_be_bytes())?;
+    output.write_all(bytes)?;
     output.flush()
 }
 
@@ -66,11 +68,18 @@ pub fn serve_supervisor() -> Result<()> {
     let mut output = io::stdout().lock();
     write_message(&mut output, READY)?;
 
-    while let Some(request) = read_message(&mut input, MAX_REQUEST)? {
+    while let Some(request) = read_message(&mut input, MAX_IMPORT_REQUEST)? {
         // This process only relays bounded frames. The disposable worker parses
         // feed data and has no access to the GUI's pipes or files.
-        let result = Client::start_role("--fetch-worker")
-            .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT));
+        let result = if request[0] == IMPORT_OPML {
+            Client::start_role("--opml-worker")
+                .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT, MAX_IMPORT_REPLY))
+        } else if request.len() <= MAX_FETCH_REQUEST {
+            Client::start_role("--fetch-worker")
+                .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT, MAX_FEED_REPLY))
+        } else {
+            Err(anyhow::anyhow!("Feed request is too large"))
+        };
         let response = match result {
             Ok(frame) => frame,
             Err(error) => error_frame(error)?,
@@ -87,7 +96,7 @@ pub fn serve_worker() -> Result<()> {
     let mut output = io::stdout().lock();
     write_message(&mut output, READY)?;
 
-    let Some(request) = read_message(&mut input, MAX_REQUEST)? else {
+    let Some(request) = read_message(&mut input, MAX_FETCH_REQUEST)? else {
         return Ok(());
     };
     let result = (|| {
@@ -101,7 +110,30 @@ pub fn serve_worker() -> Result<()> {
         Ok(feed) => serde_json::to_vec(&Reply::Feed(feed))?,
         Err(error) => error_frame(error)?,
     };
-    ensure!(response.len() <= MAX_REPLY, "Fetch reply is too large");
+    ensure!(response.len() <= MAX_FEED_REPLY, "Fetch reply is too large");
+    write_message(&mut output, &response)?;
+    Ok(())
+}
+
+pub fn serve_opml_worker() -> Result<()> {
+    sandbox::restrict_worker()?;
+    sandbox::restrict_parser_network()?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    write_message(&mut output, READY)?;
+
+    let Some(request) = read_message(&mut input, MAX_IMPORT_REQUEST)? else {
+        return Ok(());
+    };
+    ensure!(request[0] == IMPORT_OPML, "Invalid OPML request");
+    let response = match store::parse_opml(&request[1..]) {
+        Ok(feeds) => serde_json::to_vec(&Reply::Subscriptions(feeds))?,
+        Err(error) => error_frame(error)?,
+    };
+    ensure!(
+        response.len() <= MAX_IMPORT_REPLY,
+        "Import reply is too large"
+    );
     write_message(&mut output, &response)?;
     Ok(())
 }
@@ -126,21 +158,26 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_clear();
-        for name in [
-            "LD_PRELOAD",
-            "LD_LIBRARY_PATH",
-            "SSL_CERT_FILE",
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
+        for name in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
+            }
+        }
+        if role != "--opml-worker" {
+            for name in [
+                "SSL_CERT_FILE",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
             }
         }
         let parent = std::process::id() as libc::pid_t;
@@ -176,8 +213,17 @@ impl Client {
             output,
             usable: true,
         };
+        let descriptor = client.input.as_raw_fd();
+        // SAFETY: the pipe descriptor is owned by client and is valid for both calls.
+        let nonblocking = unsafe {
+            let flags = libc::fcntl(descriptor, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+        };
+        if !nonblocking {
+            return Err(io::Error::last_os_error()).context("Configuring the worker input pipe");
+        }
         ensure!(
-            client.receive(Duration::from_secs(3))? == READY,
+            client.receive(Instant::now() + Duration::from_secs(3), READY.len())? == READY,
             "Fetch worker did not report sandbox readiness"
         );
         Ok(client)
@@ -191,7 +237,11 @@ impl Client {
         let mut request = Vec::with_capacity(url.as_str().len() + 1);
         request.push(u8::from(local_access));
         request.extend_from_slice(url.as_str().as_bytes());
-        let reply = self.request(&request, SUPERVISOR_TIMEOUT)?;
+        ensure!(
+            request.len() <= MAX_FETCH_REQUEST,
+            "Fetch request is too large"
+        );
+        let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY)?;
         match serde_json::from_slice::<Reply>(&reply)
             .context("Invalid data from the fetch worker")?
         {
@@ -207,28 +257,62 @@ impl Client {
         }
     }
 
-    fn request(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+    pub fn import_opml(&mut self, bytes: &[u8]) -> Result<Vec<store::Subscription>> {
+        ensure!(
+            bytes.len() <= xml::MAX_BYTES,
+            "Subscription file is too large"
+        );
+        let mut request = Vec::with_capacity(bytes.len() + 1);
+        request.push(IMPORT_OPML);
+        request.extend_from_slice(bytes);
+        let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_IMPORT_REPLY)?;
+        match serde_json::from_slice::<Reply>(&reply)
+            .context("Invalid data from the import worker")?
+        {
+            Reply::Subscriptions(feeds) => {
+                ensure!(feeds.len() <= store::MAX_FEEDS, "Too many subscriptions");
+                for feed in &feeds {
+                    ensure!(
+                        !feed.local_access
+                            && store::feed_url(feed.url.as_str())? == feed.url
+                            && feed::clean_title(&feed.title) == feed.title,
+                        "Import worker returned an invalid subscription"
+                    );
+                }
+                Ok(feeds)
+            }
+            Reply::Error(message) if message.len() <= 384 => {
+                bail!("{}", feed::clean_title(&message))
+            }
+            _ => bail!("Import worker returned an unexpected response"),
+        }
+    }
+
+    fn request(&mut self, request: &[u8], timeout: Duration, max_reply: usize) -> Result<Vec<u8>> {
         ensure!(
             self.usable,
-            "Fetch service stopped. Restart Plain RSS to fetch again."
+            "Worker service stopped. Restart Plain RSS to use it again."
         );
-        ensure!(request.len() <= MAX_REQUEST, "Fetch request is too large");
-        let result = write_message(&mut self.input, request)
-            .context("Sending URL to the fetch process")
-            .and_then(|()| self.receive(timeout));
+        let deadline = Instant::now() + timeout;
+        let writer = TimedWriter {
+            output: &mut self.input,
+            deadline,
+        };
+        let result = write_message(writer, request)
+            .context("Sending request to the isolated process")
+            .and_then(|()| self.receive(deadline, max_reply));
         if result.is_err() {
             self.stop();
         }
         result
     }
 
-    fn receive(&mut self, timeout: Duration) -> Result<Vec<u8>> {
-        let source = TimedPipe {
-            descriptor: self.output.as_raw_fd(),
+    fn receive(&mut self, deadline: Instant, maximum: usize) -> Result<Vec<u8>> {
+        let source = TimedReader {
             input: &mut self.output,
-            deadline: Instant::now() + timeout,
+            deadline,
         };
-        read_message(source, MAX_REPLY)
+        read_message(source, maximum)
             .context("Reading the isolated fetch process")?
             .context("Isolated fetch process stopped")
     }
@@ -248,34 +332,58 @@ impl Drop for Client {
     }
 }
 
-struct TimedPipe<'a> {
-    descriptor: libc::c_int,
+struct TimedReader<'a> {
     input: &'a mut ChildStdout,
     deadline: Instant,
 }
 
-impl Read for TimedPipe<'_> {
+impl Read for TimedReader<'_> {
     fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Fetch worker timed out",
-            ));
+        wait_for_pipe(self.input.as_raw_fd(), libc::POLLIN, self.deadline)?;
+        self.input.read(target)
+    }
+}
+
+struct TimedWriter<'a> {
+    output: &'a mut ChildStdin,
+    deadline: Instant,
+}
+
+impl Write for TimedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            wait_for_pipe(self.output.as_raw_fd(), libc::POLLOUT, self.deadline)?;
+            match self.output.write(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
         }
-        let mut poll = libc::pollfd {
-            fd: self.descriptor,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll points to a single live pollfd for the duration of the call.
-        match unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int + 1) } {
-            -1 => Err(io::Error::last_os_error()),
-            0 => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Fetch worker timed out",
-            )),
-            _ => self.input.read(target),
-        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+fn wait_for_pipe(
+    descriptor: libc::c_int,
+    events: libc::c_short,
+    deadline: Instant,
+) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let timeout = || io::Error::new(io::ErrorKind::TimedOut, "Isolated worker timed out");
+    if remaining.is_zero() {
+        return Err(timeout());
+    }
+    let mut poll = libc::pollfd {
+        fd: descriptor,
+        events,
+        revents: 0,
+    };
+    // SAFETY: poll points to a single live pollfd for the duration of the call.
+    match unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int + 1) } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(timeout()),
+        _ => Ok(()),
     }
 }

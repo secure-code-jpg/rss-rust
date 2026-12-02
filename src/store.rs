@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::feed::{Article, Feed, MAX_XML_ATTRIBUTES, profile_feed_url};
+use crate::feed::{Article, Feed, clean_title, profile_feed_url};
+use crate::{worker::Client, xml};
 
 pub const MAX_FEEDS: usize = 1_000;
 pub const MAX_URL: usize = 2_048;
-const MAX_OPML: u64 = 4 * 1024 * 1024;
+const MAX_OPML: u64 = xml::MAX_BYTES as u64;
 const MAX_ARTICLE_FILE: u64 = 4 * 1024 * 1024;
 const MAX_ARTICLE_CACHE: u64 = 64 * 1024 * 1024;
 
@@ -46,7 +47,7 @@ pub fn feed_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub fn read_opml(path: &Path) -> Result<Vec<Subscription>> {
+pub fn read_opml_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut file = File::options()
         .read(true)
@@ -64,11 +65,12 @@ pub fn read_opml(path: &Path) -> Result<Vec<Subscription>> {
         bytes.len() as u64 <= MAX_OPML,
         "Subscription file is too large"
     );
-    parse_opml(&bytes)
+    Ok(bytes)
 }
 
-fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
-    let mut reader = Reader::from_reader(bytes);
+pub fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
+    let text = xml::utf8(bytes).context("Decoding OPML XML")?;
+    let mut reader = Reader::from_reader(text.as_bytes());
     reader.config_mut().check_comments = true;
     let mut stack: Vec<String> = Vec::new();
     let mut saw_root = false;
@@ -78,6 +80,7 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
 
     loop {
         let event = reader.read_event().context("Malformed OPML")?;
+        xml::check_declaration(&event, reader.buffer_position())?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 let name = tag.local_name();
@@ -100,7 +103,7 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                 let mut text = None;
                 for (index, attribute) in tag.attributes().enumerate() {
                     ensure!(
-                        index < MAX_XML_ATTRIBUTES,
+                        index < xml::MAX_ATTRIBUTES,
                         "Too many attributes on an OPML element"
                     );
                     let attribute = attribute?;
@@ -134,7 +137,7 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                             })
                             .unwrap_or_default();
                         feeds.push(Subscription {
-                            title: crate::feed::clean_title(&title),
+                            title: clean_title(&title),
                             url,
                             local_access: false,
                         });
@@ -265,7 +268,7 @@ impl Store {
         })
     }
 
-    pub fn subscriptions(&self) -> Result<Vec<Subscription>> {
+    pub fn subscriptions(&self, client: Option<&mut Client>) -> Result<Vec<Subscription>> {
         let path = self.directory.join("subscriptions.json");
         match File::open(path) {
             Ok(file) => {
@@ -292,7 +295,9 @@ impl Store {
                 if !legacy_path.try_exists()? {
                     return Ok(Vec::new());
                 }
-                read_opml(&legacy_path)
+                client
+                    .context("The isolated import service is required to read older subscriptions")?
+                    .import_opml(&read_opml_bytes(&legacy_path)?)
             }
             Err(error) => Err(error.into()),
         }
@@ -478,7 +483,7 @@ mod tests {
         export_opml(&path, std::slice::from_ref(&feed))?;
         assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
         assert_eq!(
-            read_opml(&path)?,
+            parse_opml(&read_opml_bytes(&path)?)?,
             [Subscription {
                 local_access: false,
                 ..feed

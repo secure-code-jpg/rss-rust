@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
 
@@ -27,6 +27,40 @@ fn kernel_enforces_both_sandbox_policies() -> Result<()> {
             .status()?
             .success()
     );
+    Ok(())
+}
+
+#[test]
+fn isolated_import_handles_a_full_subscription_list() -> Result<()> {
+    let mut supervisor = Command::new(BINARY)
+        .arg("--fetch-supervisor")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = supervisor.stdout.take().unwrap();
+    let mut input = supervisor.stdin.take().unwrap();
+    assert_eq!(message(&mut output)?, "Ready");
+
+    let mut document = b"<?xml version='1.0' encoding='ISO-8859-1'?><opml><body>".to_vec();
+    for index in 0..1_000 {
+        document.extend_from_slice(b"<outline text='Caf\xe9 and local news' xmlUrl='");
+        document.extend_from_slice(format!("http://localhost:9000/daily/{index}'/>").as_bytes());
+    }
+    document.extend_from_slice(b"</body></opml>");
+    input.write_all(&((document.len() + 1) as u32).to_be_bytes())?;
+    input.write_all(&[2])?;
+    input.write_all(&document)?;
+
+    let response = message(&mut output)?;
+    let feeds = response["Subscriptions"]
+        .as_array()
+        .context("missing subscriptions")?;
+    assert_eq!(feeds.len(), 1_000);
+    assert_eq!(feeds[0]["title"], "Café and local news");
+    assert_eq!(feeds[999]["url"], "http://localhost:9000/daily/999");
+    assert!(feeds.iter().all(|feed| feed["local_access"] == false));
+    drop(input);
+    ensure!(supervisor.wait()?.success());
     Ok(())
 }
 

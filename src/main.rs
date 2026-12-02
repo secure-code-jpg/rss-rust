@@ -5,6 +5,7 @@ mod render;
 mod sandbox;
 mod store;
 mod worker;
+mod xml;
 
 const APP_ID: &str = "local.plainrss.Reader";
 
@@ -16,6 +17,7 @@ fn main() -> anyhow::Result<()> {
         .and_then(|arg| arg.to_str())
     {
         Some("--fetch-worker") => worker::serve_worker(),
+        Some("--opml-worker") => worker::serve_opml_worker(),
         Some("--fetch-supervisor") => worker::serve_supervisor(),
         Some("--check-sandbox") => sandbox::check(),
         Some("--check-worker") => sandbox::check_worker(),

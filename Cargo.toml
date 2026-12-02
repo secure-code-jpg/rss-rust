@@ -1,6 +1,6 @@
 [package]
 name = "plain-rss"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.95"
 description = "A text-only Wayland RSS reader with manual fetching"
@@ -9,6 +9,7 @@ description = "A text-only Wayland RSS reader with manual fetching"
 anyhow = "1"
 egui = { git = "https://github.com/storytold/egui", rev = "faa2876b9fda5996fec5cdeb0b9d6a5d12b1eb85", features = ["default_fonts"] }
 egui-winit = { git = "https://github.com/storytold/egui", rev = "faa2876b9fda5996fec5cdeb0b9d6a5d12b1eb85", default-features = false, features = ["wayland", "smithay-clipboard"] }
+encoding_rs = "0.8"
 feed-rs = "3.1"
 flate2 = "1"
 getrandom = "0.4"
@@ -16,7 +17,7 @@ simple-dns = "0.13"
 html5gum = "0.9"
 landlock = "0.4"
 libc = "0.2"
-quick-xml = "0.42"
+quick-xml = { version = "0.42", features = ["encoding"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }

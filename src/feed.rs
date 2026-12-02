@@ -16,12 +16,11 @@ use ureq::http::{
 use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 
-use crate::dns::SystemDns;
+use crate::{dns::SystemDns, xml};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::{Host, Url};
 
-const MAX_FEED_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_XML_ATTRIBUTES: usize = 128;
+const MAX_FEED_BYTES: u64 = xml::MAX_BYTES as u64;
 const MAX_ARTICLES: usize = 60;
 const MAX_TITLE: usize = 384;
 const MAX_TEXT: usize = 12 * 1024;
@@ -78,10 +77,15 @@ fn plain(text: &str) -> bool {
 pub fn clean_title(title: &str) -> String {
     let mut result = String::new();
     for word in title.split_whitespace() {
+        let before_word = result.len();
         if !result.is_empty() && result.len() < MAX_TITLE {
             result.push(' ');
         }
+        let start = result.len();
         push_chars(&mut result, word, MAX_TITLE, false);
+        if result.len() == start {
+            result.truncate(before_word);
+        }
         if result.len() >= MAX_TITLE.saturating_sub(3) {
             break;
         }
@@ -218,11 +222,12 @@ fn validate_xml(body: &[u8]) -> Result<()> {
 
     loop {
         let event = reader.read_event().context("Malformed feed XML")?;
+        xml::check_declaration(&event, reader.buffer_position())?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 for (index, attribute) in tag.attributes().enumerate() {
                     ensure!(
-                        index < MAX_XML_ATTRIBUTES,
+                        index < xml::MAX_ATTRIBUTES,
                         "Too many attributes on a feed element"
                     );
                     attribute.context("Invalid feed XML attribute")?;
@@ -264,11 +269,14 @@ fn validate_xml(body: &[u8]) -> Result<()> {
 }
 
 fn parse(body: &[u8], url: &Url) -> Result<Feed> {
-    validate_xml(body)?;
+    let body = xml::utf8(body).context("Decoding feed XML")?;
+    validate_xml(body.as_bytes())?;
     let parsed = feed_rs::parser::Builder::new()
         .base_uri(Some(url.as_str()))
+        // The text reader does not use article IDs.
+        .id_generator(|_, _, _| String::new())
         .build()
-        .parse(body)
+        .parse(body.as_bytes())
         .context("Reading RSS or Atom feed")?;
     let title = parsed.title.as_ref().map(feed_title).unwrap_or_default();
     let articles = parsed
