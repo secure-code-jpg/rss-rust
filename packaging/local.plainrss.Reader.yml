@@ -1,0 +1,28 @@
+id: local.plainrss.Reader
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: plain-rss
+finish-args:
+  - --no-inherit-permissions
+  - --share=network
+  - --socket=wayland
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/plain-rss/.cargo
+modules:
+  - name: plain-rss
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --frozen
+      - install -Dm755 target/release/plain-rss /app/bin/plain-rss
+      - install -Dm644 packaging/local.plainrss.Reader.desktop /app/share/applications/local.plainrss.Reader.desktop
+      - install -Dm644 packaging/local.plainrss.Reader.metainfo.xml /app/share/metainfo/local.plainrss.Reader.metainfo.xml
+      - install -Dm644 packaging/local.plainrss.Reader.png /app/share/icons/hicolor/128x128/apps/local.plainrss.Reader.png
+      - cp -r third-party-licenses /app/share/plain-rss-licenses
+    sources:
+      - type: dir
+        path: source

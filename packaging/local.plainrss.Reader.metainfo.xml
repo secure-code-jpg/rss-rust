@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>local.plainrss.Reader</id>
+  <name>Plain RSS</name>
+  <summary>Read RSS and Atom feeds as text</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <launchable type="desktop-id">local.plainrss.Reader.desktop</launchable>
+  <description>
+    <p>Subscribe to feeds, fetch them on demand, and read cached articles offline. Import or export your subscription list as OPML XML.</p>
+  </description>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-02"/>
+  </releases>
+</component>

@@ -1,0 +1,217 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::time::Duration;
+
+use simple_dns::rdata::RData;
+use simple_dns::{
+    CLASS, Name, OPCODE, Packet, PacketFlag, QCLASS, Question, RCODE, TYPE, header_buffer,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PACKET: usize = 4096;
+
+#[derive(Debug)]
+pub struct SystemDns {
+    servers: Vec<SocketAddr>,
+    hosts: HashMap<String, Vec<IpAddr>>,
+}
+
+fn config_file(path: &str) -> String {
+    let mut value = String::new();
+    if let Ok(file) = File::open(path) {
+        let _ = file.take(1024 * 1024).read_to_string(&mut value);
+    }
+    value
+}
+
+fn fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split(['#', ';'])
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+}
+
+impl SystemDns {
+    /// Read the local DNS configuration before the worker gives up filesystem access.
+    pub fn load() -> Self {
+        let servers = config_file("/etc/resolv.conf")
+            .lines()
+            .filter_map(|line| {
+                let mut parts = fields(line);
+                if parts.next()? != "nameserver" {
+                    return None;
+                }
+                let ip: IpAddr = parts.next()?.parse().ok()?;
+                Some(SocketAddr::new(ip, 53))
+            })
+            .take(3)
+            .collect();
+        let mut hosts: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        for line in config_file("/etc/hosts").lines() {
+            let mut parts = fields(line);
+            if let Some(ip) = parts.next().and_then(|part| part.parse().ok()) {
+                for name in parts {
+                    hosts.entry(name.to_ascii_lowercase()).or_default().push(ip);
+                }
+            }
+        }
+        Self { servers, hosts }
+    }
+
+    pub fn resolve(&self, host: &str) -> Vec<IpAddr> {
+        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        if let Ok(ip) = host.parse() {
+            return vec![ip];
+        }
+        if host.eq_ignore_ascii_case("localhost") {
+            return vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+        }
+        if let Some(addresses) = self.hosts.get(&host.to_ascii_lowercase()) {
+            return addresses.clone();
+        }
+        let Ok(name) = Name::new(host) else {
+            return Vec::new();
+        };
+        let mut addresses = Vec::new();
+        for server in &self.servers {
+            let ipv4 = lookup(*server, &name, TYPE::A);
+            if let Ok(mut result) = ipv4 {
+                addresses.append(&mut result);
+                if let Ok(mut result) = lookup(*server, &name, TYPE::AAAA) {
+                    addresses.append(&mut result);
+                }
+                if !addresses.is_empty() {
+                    break;
+                }
+            }
+        }
+        addresses
+    }
+}
+
+fn lookup(server: SocketAddr, name: &Name<'_>, kind: TYPE) -> io::Result<Vec<IpAddr>> {
+    let mut random = [0; 2];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let id = u16::from_ne_bytes(random);
+    let mut query = Packet::new_query(id);
+    query.set_flags(PacketFlag::RECURSION_DESIRED);
+    query.questions.push(Question::new(
+        name.clone(),
+        kind.into(),
+        QCLASS::CLASS(CLASS::IN),
+        false,
+    ));
+    let bytes = query.build_bytes_vec().map_err(io::Error::other)?;
+
+    let source = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(source)?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    socket.connect(server)?;
+    socket.send(&bytes)?;
+    let mut buffer = [0; MAX_PACKET];
+    let length = socket.recv(&mut buffer)?;
+    let mut response = &buffer[..length];
+    if header_buffer::id(response).ok() != Some(id)
+        || !header_buffer::has_flags(response, PacketFlag::RESPONSE).unwrap_or(false)
+    {
+        return Err(invalid_response());
+    }
+    let tcp;
+    if header_buffer::has_flags(response, PacketFlag::TRUNCATION).unwrap_or(false) {
+        tcp = tcp_query(server, &bytes)?;
+        response = &tcp;
+    }
+    parse_response(response, &query, kind)
+}
+
+fn tcp_query(server: SocketAddr, message: &[u8]) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server, TIMEOUT)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let mut frame = Vec::with_capacity(message.len() + 2);
+    frame.extend((message.len() as u16).to_be_bytes());
+    frame.extend(message);
+    stream.write_all(&frame)?;
+    let mut length = [0; 2];
+    stream.read_exact(&mut length)?;
+    let length = u16::from_be_bytes(length) as usize;
+    if length > MAX_PACKET {
+        return Err(invalid_response());
+    }
+    let mut buffer = vec![0; length];
+    stream.read_exact(&mut buffer)?;
+    Ok(buffer)
+}
+
+fn invalid_response() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid DNS reply")
+}
+
+fn parse_response(bytes: &[u8], query: &Packet<'_>, kind: TYPE) -> io::Result<Vec<IpAddr>> {
+    let counts = bytes.get(4..12).ok_or_else(invalid_response)?;
+    if counts
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|count| u16::from_be_bytes(*count) as usize)
+        .sum::<usize>()
+        > 96
+    {
+        return Err(invalid_response());
+    }
+    let reply = Packet::parse(bytes).map_err(io::Error::other)?;
+    let expected = &query.questions[0];
+    let [question] = reply.questions.as_slice() else {
+        return Err(invalid_response());
+    };
+    if reply.id() != query.id()
+        || !reply.has_flags(PacketFlag::RESPONSE)
+        || reply.has_flags(PacketFlag::TRUNCATION)
+        || reply.opcode() != OPCODE::StandardQuery
+        || !question
+            .qname
+            .to_string()
+            .eq_ignore_ascii_case(&expected.qname.to_string())
+        || question.qtype != expected.qtype
+        || question.qclass != expected.qclass
+    {
+        return Err(invalid_response());
+    }
+    if reply.rcode() != RCODE::NoError {
+        return Ok(Vec::new());
+    }
+
+    let mut name = expected.qname.to_string();
+    for _ in 0..8 {
+        let mut next = None;
+        let mut addresses = Vec::new();
+        for record in &reply.answers {
+            if record.class != CLASS::IN || !record.name.to_string().eq_ignore_ascii_case(&name) {
+                continue;
+            }
+            match &record.rdata {
+                RData::A(record) if kind == TYPE::A => {
+                    addresses.push(Ipv4Addr::from(record.address).into())
+                }
+                RData::AAAA(record) if kind == TYPE::AAAA => {
+                    addresses.push(Ipv6Addr::from(record.address).into())
+                }
+                RData::CNAME(record) => next = Some(record.to_string()),
+                _ => {}
+            }
+        }
+        if !addresses.is_empty() {
+            return Ok(addresses);
+        }
+        let Some(alias) = next else { break };
+        name = alias;
+    }
+    Ok(Vec::new())
+}

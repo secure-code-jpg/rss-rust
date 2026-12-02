@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Plain RSS
+Comment=Read RSS and Atom feeds as text
+Exec=plain-rss
+Icon=local.plainrss.Reader
+Terminal=false
+Categories=Network;News;
+Keywords=RSS;Atom;OPML;Feeds;
+StartupNotify=true

@@ -1,0 +1,27 @@
+mod app;
+mod dns;
+mod feed;
+mod render;
+mod sandbox;
+mod store;
+mod worker;
+
+const APP_ID: &str = "local.plainrss.Reader";
+
+fn main() -> anyhow::Result<()> {
+    sandbox::pin_to_one_cpu()?;
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--fetch-worker") => worker::serve(),
+        Some("--check-sandbox") => sandbox::check(),
+        Some("--check-worker") => sandbox::check_worker(),
+        _ => {
+            let client = worker::Client::start();
+            sandbox::restrict_gui()?;
+            app::run(client)
+        }
+    }
+}
