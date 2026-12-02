@@ -115,7 +115,7 @@ impl Reader {
     }
 
     fn add(&mut self) -> Result<()> {
-        let url = store::feed_url(&self.new_url)?;
+        let url = crate::feed::profile_feed_url(store::feed_url(&self.new_url)?)?;
         ensure!(
             !self.subscriptions.iter().any(|feed| feed.url == url),
             "Already subscribed to this feed"
@@ -371,7 +371,7 @@ impl Reader {
                 ui.horizontal_wrapped(|ui| {
                     let field = ui.add(
                         TextEdit::singleline(&mut self.new_url)
-                            .hint_text("Feed URL")
+                            .hint_text("Feed or Mastodon profile URL")
                             .desired_width(220.0)
                             .char_limit(store::MAX_URL),
                     );

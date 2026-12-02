@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_plain-rss");
@@ -30,7 +31,7 @@ fn kernel_enforces_both_sandbox_policies() -> Result<()> {
 }
 
 #[test]
-fn isolated_worker_fetches_one_feed_and_ignores_media() -> Result<()> {
+fn isolated_worker_fetches_a_gzip_profile_feed_and_ignores_media() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let mut worker = Command::new(BINARY)
@@ -42,7 +43,7 @@ fn isolated_worker_fetches_one_feed_and_ignores_media() -> Result<()> {
     let mut input = worker.stdin.take().unwrap();
     assert_eq!(message(&mut output)?, "Ready");
 
-    let url = format!("http://localhost:{}/feed.xml", address.port());
+    let url = format!("http://localhost:{}/@Mastodon", address.port());
     let server = std::thread::spawn(move || -> Result<_> {
         listener.set_nonblocking(true)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -62,22 +63,26 @@ fn isolated_worker_fetches_one_feed_and_ignores_media() -> Result<()> {
         let mut reader = BufReader::new(&connection);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        assert!(line.starts_with("GET /feed.xml "));
+        assert!(line.starts_with("GET /@Mastodon.rss "));
         while !line.is_empty() && line != "\r\n" {
             line.clear();
             reader.read_line(&mut line)?;
         }
         let xml = format!(
             r#"<rss version="2.0"><channel><title>Test</title><link>http://{address}/</link>
-          <description>News</description><item><title>Hello</title><description><![CDATA[
+          <description>News</description><item><description><![CDATA[
           <p>Text only</p><img src="http://{address}/tracker"><video src="http://{address}/video"></video>
           <script>invisible</script>]]></description></item></channel></rss>"#
         );
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+        gzip.write_all(xml.as_bytes())?;
+        let payload = gzip.finish()?;
         write!(
             connection,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-            xml.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
         )?;
+        connection.write_all(&payload)?;
         Ok(listener)
     });
 
@@ -96,6 +101,7 @@ fn isolated_worker_fetches_one_feed_and_ignores_media() -> Result<()> {
         response["Feed"]["articles"][0]["text"], "Text only",
         "{response}"
     );
+    assert_eq!(response["Feed"]["articles"][0]["title"], "Text only");
     ensure!(worker.wait()?.success());
     let listener = server.join().unwrap()?;
     assert_eq!(

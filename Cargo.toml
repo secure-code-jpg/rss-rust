@@ -1,6 +1,6 @@
 [package]
 name = "plain-rss"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 description = "A text-only Wayland RSS reader with manual fetching"
@@ -10,6 +10,7 @@ anyhow = "1"
 egui = { git = "https://github.com/storytold/egui", rev = "faa2876b9fda5996fec5cdeb0b9d6a5d12b1eb85", features = ["default_fonts"] }
 egui-winit = { git = "https://github.com/storytold/egui", rev = "faa2876b9fda5996fec5cdeb0b9d6a5d12b1eb85", default-features = false, features = ["wayland", "smithay-clipboard"] }
 feed-rs = "3.1"
+flate2 = "1"
 getrandom = "0.4"
 simple-dns = "0.13"
 html5gum = "0.9"
@@ -23,7 +24,7 @@ serde_json = "1"
 sha2 = "0.11"
 softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
 tempfile = "3"
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = { version = "2", features = ["serde"] }
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle", "rwh_06"] }
 

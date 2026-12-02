@@ -5,10 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use flate2::read::MultiGzDecoder;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use quick_xml::{Reader, events::Event};
 use serde::{Deserialize, Serialize};
-use ureq::http::{StatusCode, Uri, header::LOCATION};
+use ureq::http::{
+    StatusCode, Uri,
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, LOCATION},
+};
 use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 
@@ -17,6 +21,7 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::{Host, Url};
 
 const MAX_FEED_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_XML_ATTRIBUTES: usize = 128;
 const MAX_ARTICLES: usize = 60;
 const MAX_TITLE: usize = 384;
 const MAX_TEXT: usize = 12 * 1024;
@@ -215,6 +220,13 @@ fn validate_xml(body: &[u8]) -> Result<()> {
         let event = reader.read_event().context("Malformed feed XML")?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
+                for (index, attribute) in tag.attributes().enumerate() {
+                    ensure!(
+                        index < MAX_XML_ATTRIBUTES,
+                        "Too many attributes on a feed element"
+                    );
+                    attribute.context("Invalid feed XML attribute")?;
+                }
                 if depth == 0 {
                     ensure!(
                         !saw_root && matches!(tag.local_name().as_ref(), "rss" | "RDF" | "feed"),
@@ -264,12 +276,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
         .into_iter()
         .take(MAX_ARTICLES)
         .map(|entry| {
-            let title = entry
-                .title
-                .as_ref()
-                .map(feed_title)
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| "Untitled article".to_owned());
+            let title = entry.title.as_ref().map(feed_title).unwrap_or_default();
             let date = entry
                 .published
                 .or(entry.updated)
@@ -287,6 +294,16 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
                     })
                 })
                 .unwrap_or_default();
+            let title = if title.is_empty() {
+                let preview = clean_title(&text);
+                if preview.is_empty() {
+                    "Untitled article".to_owned()
+                } else {
+                    preview
+                }
+            } else {
+                title
+            };
             Article { title, date, text }
         })
         .collect();
@@ -349,6 +366,45 @@ fn local_ip(address: IpAddr) -> bool {
     }
 }
 
+pub fn profile_feed_url(mut url: Url) -> Result<Url> {
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    if url.query().is_some()
+        || !path.strip_prefix("/@").is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+    {
+        return Ok(url);
+    }
+    url.set_path(&format!("{path}.rss"));
+    crate::store::feed_url(url.as_str())
+}
+
+fn redirect_url(current: &Url, location: &str) -> Result<Url> {
+    let next = current.join(location).context("Invalid feed redirect")?;
+    let next = crate::store::feed_url(next.as_str())?;
+    ensure!(
+        current.scheme() != "https" || next.scheme() == "https",
+        "HTTPS feed attempted to redirect to HTTP"
+    );
+    Ok(next)
+}
+
+fn decode_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    MultiGzDecoder::new(bytes)
+        .take(MAX_FEED_BYTES + 1)
+        .read_to_end(&mut decoded)
+        .context("Decoding gzip feed")?;
+    ensure!(
+        decoded.len() as u64 <= MAX_FEED_BYTES,
+        "Decoded feed is too large"
+    );
+    Ok(decoded)
+}
+
 pub struct Network {
     dns: Arc<SystemDns>,
     proxy: Option<ureq::Proxy>,
@@ -372,13 +428,8 @@ impl Network {
 
     pub fn fetch(&self, original: &Url, local_access: bool) -> Result<Feed> {
         let deadline = Instant::now() + Duration::from_secs(22);
-        let mut url = original.clone();
+        let mut url = profile_feed_url(original.clone())?;
         for hop in 0..=4 {
-            ensure!(
-                original.scheme() != "https" || url.scheme() == "https",
-                "HTTPS feed attempted to redirect to HTTP"
-            );
-
             let allow_local =
                 local_access && local_candidate(original) && url.origin() == original.origin();
             ensure!(
@@ -440,6 +491,7 @@ impl Network {
                     "Accept",
                     "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1",
                 )
+                .header(ACCEPT_ENCODING, "gzip, identity")
                 .call()
                 .context("Fetching feed")?;
             if matches!(
@@ -455,10 +507,7 @@ impl Network {
                     .headers()
                     .get(LOCATION)
                     .context("Redirect has no destination")?;
-                let next = url
-                    .join(location.to_str()?)
-                    .context("Invalid feed redirect")?;
-                url = crate::store::feed_url(next.as_str())?;
+                url = redirect_url(&url, location.to_str()?)?;
                 continue;
             }
 
@@ -467,6 +516,19 @@ impl Network {
                 "Feed returned HTTP {}",
                 response.status()
             );
+            let mut encodings = response.headers().get_all(CONTENT_ENCODING).iter();
+            let encoding = encodings.next().map(|value| value.to_str()).transpose()?;
+            ensure!(
+                encodings.next().is_none(),
+                "Multiple feed content encodings"
+            );
+            let gzip = match encoding.map(str::trim) {
+                Some(encoding) if encoding.eq_ignore_ascii_case("gzip") => true,
+                Some(encoding) if !encoding.eq_ignore_ascii_case("identity") => {
+                    bail!("Unsupported feed content encoding")
+                }
+                _ => false,
+            };
             let bytes = response
                 .body_mut()
                 .with_config()
@@ -476,6 +538,9 @@ impl Network {
             drop(response);
             drop(agent);
             crate::sandbox::restrict_parser_network()?;
+            if gzip {
+                return parse(&decode_gzip(&bytes)?, &url);
+            }
             return parse(&bytes, &url);
         }
         unreachable!("the redirect limit is enforced in the loop")
@@ -561,6 +626,34 @@ impl Resolver for RequestResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mastodon_profile_changes_only_the_path() -> Result<()> {
+        let profile = Url::parse("https://example.org:8443/@Account_Name/")?;
+        let rss = profile_feed_url(profile.clone())?;
+        assert_eq!(rss.path(), "/@Account_Name.rss");
+        assert_eq!(rss.origin(), profile.origin());
+        for value in [
+            "https://example.org/@name.rss",
+            "https://example.org/@name/123",
+            "https://example.org/@name?feed=rss",
+            "https://example.org/feed",
+        ] {
+            let url = Url::parse(value)?;
+            assert_eq!(profile_feed_url(url.clone())?, url);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redirects_preserve_secure_transport() -> Result<()> {
+        let http = Url::parse("http://example.org/rss")?;
+        let https = Url::parse("https://example.org/rss")?;
+        assert_eq!(redirect_url(&http, https.as_str())?, https);
+        assert_eq!(redirect_url(&https, "/atom")?.scheme(), "https");
+        assert!(redirect_url(&https, http.as_str()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn converts_rss_html_to_visible_text() -> Result<()> {

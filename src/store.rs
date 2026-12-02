@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::feed::{Article, Feed};
+use crate::feed::{Article, Feed, MAX_XML_ATTRIBUTES, profile_feed_url};
 
 pub const MAX_FEEDS: usize = 1_000;
 pub const MAX_URL: usize = 2_048;
@@ -93,13 +93,19 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                     ensure!(!saw_body, "OPML contains more than one body");
                     saw_body = true;
                 }
-                if stack.get(1).is_some_and(|name| name == "body") && name == "outline" {
-                    let mut url = None;
-                    let mut title = None;
-                    let mut text = None;
-                    for attribute in tag.attributes() {
-                        let attribute = attribute?;
-                        let target = match attribute.key.local_name().as_ref() {
+                let is_outline =
+                    stack.get(1).is_some_and(|name| name == "body") && name == "outline";
+                let mut url = None;
+                let mut title = None;
+                let mut text = None;
+                for (index, attribute) in tag.attributes().enumerate() {
+                    ensure!(
+                        index < MAX_XML_ATTRIBUTES,
+                        "Too many attributes on an OPML element"
+                    );
+                    let attribute = attribute?;
+                    if is_outline {
+                        let target = match attribute.key.as_ref() {
                             "xmlUrl" => &mut url,
                             "title" => &mut title,
                             "text" => &mut text,
@@ -111,25 +117,27 @@ fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                                 .into_owned(),
                         );
                     }
-                    if let Some(url) = url {
-                        let url = feed_url(&url).with_context(|| {
-                            format!("Invalid URL in outline {}", feeds.len() + 1)
-                        })?;
-                        if seen.insert(url.clone()) {
-                            ensure!(
-                                feeds.len() < MAX_FEEDS,
-                                "OPML contains too many subscriptions"
-                            );
-                            let title = title
-                                .filter(|value| !value.trim().is_empty())
-                                .or_else(|| text.filter(|label| label != url.as_str()))
-                                .unwrap_or_default();
-                            feeds.push(Subscription {
-                                title: crate::feed::clean_title(&title),
-                                url,
-                                local_access: false,
-                            });
-                        }
+                }
+                if let Some(address) = url {
+                    let url = feed_url(&address)
+                        .and_then(profile_feed_url)
+                        .with_context(|| format!("Invalid URL in outline {}", feeds.len() + 1))?;
+                    if seen.insert(url.clone()) {
+                        ensure!(
+                            feeds.len() < MAX_FEEDS,
+                            "OPML contains too many subscriptions"
+                        );
+                        let title = title
+                            .filter(|value| !value.trim().is_empty())
+                            .or_else(|| {
+                                text.filter(|label| label != &address && label != url.as_str())
+                            })
+                            .unwrap_or_default();
+                        feeds.push(Subscription {
+                            title: crate::feed::clean_title(&title),
+                            url,
+                            local_access: false,
+                        });
                     }
                 }
                 if matches!(event, Event::Start(_)) {
@@ -180,6 +188,10 @@ pub fn export_opml(path: &Path, feeds: &[Subscription]) -> Result<()> {
         .context("opening export file")?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "Choose a regular file for export");
+    ensure!(
+        metadata.nlink() == 1,
+        "Choose an export file without hard links"
+    );
     if metadata.permissions().mode() & 0o077 != 0 {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .context("making the export readable by its owner only")?;
@@ -201,15 +213,16 @@ fn write_opml(output: impl Write, feeds: &[Subscription]) -> Result<()> {
     writer.write_event(Event::End(BytesEnd::new("head")))?;
     writer.write_event(Event::Start(BytesStart::new("body")))?;
     for feed in feeds {
+        let url = profile_feed_url(feed.url.clone())?;
         let title = if feed.title.is_empty() {
-            feed.url.as_str()
+            url.as_str()
         } else {
             &feed.title
         };
         let mut outline = BytesStart::new("outline").with_attributes([
             ("type", "rss"),
             ("text", title),
-            ("xmlUrl", feed.url.as_str()),
+            ("xmlUrl", url.as_str()),
         ]);
         if !feed.title.is_empty() {
             outline.push_attribute(("title", feed.title.as_str()));
@@ -440,6 +453,18 @@ mod tests {
     }
 
     #[test]
+    fn opml_uses_the_canonical_feed_url_and_ignores_extension_attributes() -> Result<()> {
+        let input = br#"<opml version="2.0" xmlns:custom="urn:example"><body>
+            <outline xmlUrl="https://example.org/@name" custom:xmlUrl="https://example.org/other"/>
+            <outline xmlUrl="https://example.org/@name.rss"/>
+        </body></opml>"#;
+        let feeds = parse_opml(input)?;
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].url.as_str(), "https://example.org/@name.rss");
+        Ok(())
+    }
+
+    #[test]
     fn exports_private_files_and_excludes_local_approval() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("subscriptions.xml");
@@ -459,6 +484,18 @@ mod tests {
                 ..feed
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn export_preserves_an_existing_file_with_multiple_names() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.xml");
+        let second = directory.path().join("second.xml");
+        fs::write(&first, "existing content")?;
+        fs::hard_link(&first, &second)?;
+        assert!(export_opml(&second, &[]).is_err());
+        assert_eq!(fs::read_to_string(&first)?, "existing content");
         Ok(())
     }
 
