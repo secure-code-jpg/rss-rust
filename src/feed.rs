@@ -398,39 +398,25 @@ fn public_ip(address: IpAddr) -> bool {
                         | (224..=255, _, _)
                 )
         }
-        IpAddr::V6(address) => {
-            if let Some(mapped) = address.to_ipv4_mapped() {
-                return public_ip(mapped.into());
-            }
-            let [first, second, ..] = address.segments();
-            matches!(first, 0x2000..=0x3fff)
-                && !matches!(
-                    (first, second),
-                    (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
-                )
-        }
+        IpAddr::V6(_) => false,
     }
 }
 
 pub fn local_candidate(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(address)) => local_ip(address.into()),
-        Some(Host::Ipv6(address)) => local_ip(address.into()),
         Some(Host::Domain(name)) => {
             let name = name.trim_end_matches('.');
             name == "localhost" || name.ends_with(".local") || name.ends_with(".home.arpa")
         }
-        None => false,
+        Some(Host::Ipv6(_)) | None => false,
     }
 }
 
 fn local_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => address.is_private() || address.is_loopback(),
-        IpAddr::V6(address) => address.to_ipv4_mapped().map_or_else(
-            || address.is_unique_local() || address.is_loopback(),
-            |mapped| local_ip(mapped.into()),
-        ),
+        IpAddr::V6(_) => false,
     }
 }
 
@@ -498,6 +484,10 @@ impl Network {
         let deadline = Instant::now() + Duration::from_secs(22);
         let mut url = profile_feed_url(original.clone())?;
         for hop in 0..=4 {
+            ensure!(
+                !matches!(url.host(), Some(Host::Ipv6(_))),
+                "IPv6 feed addresses are disabled"
+            );
             let allow_local =
                 local_access && local_candidate(original) && url.origin() == original.origin();
             ensure!(
@@ -519,7 +509,7 @@ impl Network {
                 .collect();
             ensure!(
                 !addresses.is_empty(),
-                "No permitted network address for {host}"
+                "No permitted IPv4 address for {host}"
             );
 
             let uri: Uri = url.as_str().parse().context("Invalid HTTP feed URL")?;

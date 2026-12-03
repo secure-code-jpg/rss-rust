@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use simple_dns::rdata::RData;
@@ -43,17 +43,20 @@ impl SystemDns {
                 if parts.next()? != "nameserver" {
                     return None;
                 }
-                let ip: IpAddr = parts.next()?.parse().ok()?;
-                Some(SocketAddr::new(ip, 53))
+                let ip: Ipv4Addr = parts.next()?.parse().ok()?;
+                Some(SocketAddr::new(ip.into(), 53))
             })
             .take(3)
             .collect();
         let mut hosts: HashMap<String, Vec<IpAddr>> = HashMap::new();
         for line in config_file("/etc/hosts").lines() {
             let mut parts = fields(line);
-            if let Some(ip) = parts.next().and_then(|part| part.parse().ok()) {
+            if let Some(ip) = parts.next().and_then(|part| part.parse::<Ipv4Addr>().ok()) {
                 for name in parts {
-                    hosts.entry(name.to_ascii_lowercase()).or_default().push(ip);
+                    hosts
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push(ip.into());
                 }
             }
         }
@@ -62,11 +65,11 @@ impl SystemDns {
 
     pub fn resolve(&self, host: &str, deadline: Instant) -> Vec<IpAddr> {
         let host = host.trim_matches(['[', ']']).trim_end_matches('.');
-        if let Ok(ip) = host.parse() {
-            return vec![ip];
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return if ip.is_ipv4() { vec![ip] } else { Vec::new() };
         }
         if host.eq_ignore_ascii_case("localhost") {
-            return vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+            return vec![Ipv4Addr::LOCALHOST.into()];
         }
         if let Some(addresses) = self.hosts.get(&host.to_ascii_lowercase()) {
             return addresses.clone();
@@ -74,21 +77,17 @@ impl SystemDns {
         let Ok(name) = Name::new(host) else {
             return Vec::new();
         };
-        let mut addresses = Vec::new();
         for server in &self.servers {
-            for kind in [TYPE::A, TYPE::AAAA] {
-                if Instant::now() >= deadline {
-                    return addresses;
-                }
-                if let Ok(mut result) = lookup(*server, &name, kind, deadline) {
-                    addresses.append(&mut result);
-                }
-            }
-            if !addresses.is_empty() {
+            if Instant::now() >= deadline {
                 break;
             }
+            if let Ok(addresses) = lookup(*server, &name, deadline)
+                && !addresses.is_empty()
+            {
+                return addresses;
+            }
         }
-        addresses
+        Vec::new()
     }
 }
 
@@ -103,7 +102,6 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 fn lookup(
     server: SocketAddr,
     name: &Name<'_>,
-    kind: TYPE,
     overall_deadline: Instant,
 ) -> io::Result<Vec<IpAddr>> {
     let deadline = overall_deadline.min(Instant::now() + TIMEOUT);
@@ -114,18 +112,13 @@ fn lookup(
     query.set_flags(PacketFlag::RECURSION_DESIRED);
     query.questions.push(Question::new(
         name.clone(),
-        kind.into(),
+        TYPE::A.into(),
         QCLASS::CLASS(CLASS::IN),
         false,
     ));
     let bytes = query.build_bytes_vec().map_err(io::Error::other)?;
 
-    let source = if server.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(source)?;
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.set_write_timeout(Some(remaining(deadline)?))?;
     socket.connect(server)?;
     socket.send(&bytes)?;
@@ -143,7 +136,7 @@ fn lookup(
         tcp = tcp_query(server, &bytes, deadline)?;
         response = &tcp;
     }
-    parse_response(response, &query, kind)
+    parse_response(response, &query)
 }
 
 fn tcp_query(server: SocketAddr, message: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
@@ -181,7 +174,7 @@ fn invalid_response() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid DNS reply")
 }
 
-fn parse_response(bytes: &[u8], query: &Packet<'_>, kind: TYPE) -> io::Result<Vec<IpAddr>> {
+fn parse_response(bytes: &[u8], query: &Packet<'_>) -> io::Result<Vec<IpAddr>> {
     let counts = bytes.get(4..12).ok_or_else(invalid_response)?;
     if counts
         .as_chunks::<2>()
@@ -224,12 +217,7 @@ fn parse_response(bytes: &[u8], query: &Packet<'_>, kind: TYPE) -> io::Result<Ve
                 continue;
             }
             match &record.rdata {
-                RData::A(record) if kind == TYPE::A => {
-                    addresses.push(Ipv4Addr::from(record.address).into())
-                }
-                RData::AAAA(record) if kind == TYPE::AAAA => {
-                    addresses.push(Ipv6Addr::from(record.address).into())
-                }
+                RData::A(record) => addresses.push(Ipv4Addr::from(record.address).into()),
                 RData::CNAME(record) => next = Some(record.to_string()),
                 _ => {}
             }

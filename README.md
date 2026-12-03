@@ -75,6 +75,8 @@ Downloads, decompressed feed bodies, and normalized XML are each limited to 4 Mi
 
 HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. If an HTTP(S) proxy is configured in the environment, public feed requests respect that proxy and `NO_PROXY`. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback. The app checks destination addresses for each redirect. A configured proxy is trusted to resolve and route its requests.
 
-Private-IP feeds, localhost, and names under `.local` or `.home.arpa` require **Allow local feed** on the selected subscription. That approval stays in app storage and never enters exported OPML. Imported or older subscriptions need a fresh approval, and approved local feeds are contacted directly on the approved origin. Exports use owner-only file permissions.
+Plain RSS uses IPv4 for its own network connections and queries only IPv4 address records. Feeds and system DNS servers that are only reachable over IPv6 require an IPv4 alternative. An external proxy controls its own upstream connections.
+
+Private IPv4 feeds, localhost, and names under `.local` or `.home.arpa` require **Allow local feed** on the selected subscription. That approval stays in app storage and never enters exported OPML. Imported or older subscriptions need a fresh approval, and approved local feeds are contacted directly on the approved origin. Exports use owner-only file permissions.
 
 The allocator uses the system allocation ABI. To add GrapheneOS `hardened_malloc`, package its shared library under `/app/lib` and set `LD_PRELOAD` to its path in the Flatpak. The GUI passes that setting to the worker before applying its syscall restrictions.

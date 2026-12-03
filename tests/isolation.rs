@@ -77,6 +77,15 @@ fn isolated_worker_fetches_a_gzip_profile_feed_and_ignores_media() -> Result<()>
     let mut input = worker.stdin.take().unwrap();
     assert_eq!(message(&mut output)?, "Ready");
 
+    let ipv6 = b"http://[::1]/feed";
+    input.write_all(&((ipv6.len() + 1) as u32).to_be_bytes())?;
+    input.write_all(&[1])?;
+    input.write_all(ipv6)?;
+    assert_eq!(
+        message(&mut output)?["Error"],
+        "IPv6 feed addresses are disabled"
+    );
+
     let url = format!("http://localhost:{}/@Mastodon", address.port());
     let server = std::thread::spawn(move || -> Result<_> {
         listener.set_nonblocking(true)?;

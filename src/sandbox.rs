@@ -251,13 +251,11 @@ pub fn restrict_worker() -> Result<()> {
 
     let type_mask = (!(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)) as u32 as u64;
     let mut socket_rules = Vec::new();
-    for family in [libc::AF_INET, libc::AF_INET6] {
-        for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
-            socket_rules.push(SeccompRule::new(vec![
-                condition(0, SeccompCmpOp::Eq, family)?,
-                condition(1, SeccompCmpOp::MaskedEq(type_mask), kind)?,
-            ])?);
-        }
+    for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
+        socket_rules.push(SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Eq, libc::AF_INET)?,
+            condition(1, SeccompCmpOp::MaskedEq(type_mask), kind)?,
+        ])?);
     }
     rules.insert(libc::SYS_socket, socket_rules);
     rules.insert(
@@ -319,6 +317,10 @@ pub fn check_worker() -> Result<()> {
     ensure!(
         socket_allowed(libc::AF_INET),
         "worker could not create TCP socket"
+    );
+    ensure!(
+        !socket_allowed(libc::AF_INET6),
+        "download worker can create IPv6 sockets"
     );
     ensure!(
         !socket_allowed(libc::AF_UNIX),
