@@ -23,5 +23,9 @@ sed 's|^directory = .*|directory = "vendor"|' "$stage/vendor-config.toml" > "$st
 flatpak-builder --user --install-deps-from=flathub --force-clean \
     --state-dir="$stage/builder" --repo="$stage/repo" \
     "$stage/build" "$stage/$app_id.yml"
+if [ ! -s "$stage/build/files/share/app-info/xmls/$app_id.xml.gz" ]; then
+    "$project/packaging/compose-appstream.sh" "$stage/build/files"
+    flatpak build-export --update-appstream "$stage/repo" "$stage/build" master
+fi
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
     "$stage/repo" "$destination" "$app_id" master

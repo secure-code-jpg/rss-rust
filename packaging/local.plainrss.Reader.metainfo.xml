@@ -5,12 +5,20 @@
   <summary>Read RSS and Atom feeds as text</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.secure-code-jpg">
+    <name>secure-code-jpg</name>
+  </developer>
+  <url type="homepage">https://github.com/secure-code-jpg/rss-rust</url>
+  <url type="vcs-browser">https://github.com/secure-code-jpg/rss-rust</url>
   <launchable type="desktop-id">local.plainrss.Reader.desktop</launchable>
   <description>
     <p>Subscribe to feeds, fetch them on demand, and read cached articles offline. Import or export your subscription list as OPML XML.</p>
   </description>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.6" date="2026-12-03">
+      <description><p>Embedded AppStream catalog metadata so software centers can show the GPLv3 license for the downloadable Flatpak.</p></description>
+    </release>
     <release version="0.1.5" date="2026-12-03">
       <description><p>Added HTTPS-first fetching, IPv4-only connections, separate download and parse workers, and tighter process isolation.</p></description>
     </release>

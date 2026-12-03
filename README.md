@@ -15,7 +15,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.5-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-0.1.6-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
@@ -26,13 +26,13 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
 1. Install the build tools. Use Cargo and Rust 1.95 or newer. `rustc --version` shows your current version.
 
    ```sh
-   sudo dnf install flatpak flatpak-builder git cargo rust
+   sudo dnf install flatpak flatpak-builder appstream-compose git cargo rust
    ```
 
 2. Clone the release you want to build and set up the Flatpak build runtime.
 
    ```sh
-   git clone --branch v0.1.5 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
+   git clone --branch v0.1.6 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
    cd plain-rss
    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
    flatpak install --user flathub \
@@ -41,7 +41,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
      org.freedesktop.Sdk.Extension.rust-stable//26.08
    ```
 
-   You can also unpack `plain-rss-0.1.5-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
+   You can also unpack `plain-rss-0.1.6-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
 
 3. Build the bundle, then install and launch it in a Plasma Wayland session.
 
@@ -84,3 +84,5 @@ Plain RSS uses IPv4 for its own network connections and queries only IPv4 addres
 Private IPv4 feeds, localhost, and names under `.local` or `.home.arpa` require **Allow local feed** on the selected subscription. That approval stays in app storage and never enters exported OPML. Imported or older subscriptions need a fresh approval, and approved local feeds are contacted directly on the approved origin. Exports use owner-only file permissions.
 
 The allocator uses the system allocation ABI. To add GrapheneOS `hardened_malloc`, package its shared library under `/app/lib` and set `LD_PRELOAD` to its path in the Flatpak. The GUI passes that setting to the worker before applying its syscall restrictions.
+
+Plain RSS is free software licensed under GPL version 3 only. See [LICENSE](LICENSE).
