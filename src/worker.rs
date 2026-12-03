@@ -66,6 +66,35 @@ fn error_frame(error: anyhow::Error) -> Result<Vec<u8>> {
 }
 
 pub fn serve_supervisor() -> Result<()> {
+    let mut launcher = Client::start_role("--worker-launcher")?;
+    sandbox::restrict_supervisor(launcher.child.id())?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    write_message(&mut output, READY)?;
+
+    while let Some(request) = read_message(&mut input, MAX_IMPORT_REQUEST)? {
+        let reply_limit = if request[0] == IMPORT_OPML {
+            MAX_IMPORT_REPLY
+        } else {
+            MAX_FEED_REPLY
+        };
+        let response = match launcher.request(
+            &request,
+            SUPERVISOR_TIMEOUT - Duration::from_secs(1),
+            reply_limit,
+        ) {
+            Ok(reply) => reply,
+            Err(error) => error_frame(error)?,
+        };
+        write_message(&mut output, &response)?;
+        if !launcher.is_usable() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn serve_launcher() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     write_message(&mut output, READY)?;

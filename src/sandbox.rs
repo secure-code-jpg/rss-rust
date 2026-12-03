@@ -146,6 +146,15 @@ fn make_nondumpable() -> Result<()> {
 }
 
 pub fn restrict_worker() -> Result<()> {
+    restrict_worker_policy(None)
+}
+
+pub fn restrict_supervisor(launcher_pid: u32) -> Result<()> {
+    restrict_worker_policy(Some(launcher_pid))?;
+    restrict_parser_network()
+}
+
+fn restrict_worker_policy(launcher_pid: Option<u32>) -> Result<()> {
     make_nondumpable()?;
     let limit = libc::rlimit {
         rlim_cur: 32,
@@ -272,6 +281,17 @@ pub fn restrict_worker() -> Result<()> {
             .collect::<Result<Vec<_>>>()?,
     );
 
+    if let Some(pid) = launcher_pid {
+        rules.insert(libc::SYS_wait4, Vec::new());
+        rules.insert(
+            libc::SYS_kill,
+            vec![SeccompRule::new(vec![
+                condition(0, SeccompCmpOp::Eq, pid as i32)?,
+                condition(1, SeccompCmpOp::Eq, libc::SIGKILL)?,
+            ])?],
+        );
+    }
+
     install(rules, DENIED, SeccompAction::Allow)
 }
 
@@ -353,7 +373,31 @@ pub fn check_worker() -> Result<()> {
     Ok(())
 }
 
+pub fn check_supervisor() -> Result<()> {
+    restrict_supervisor(std::process::id())?;
+    ensure!(
+        !socket_allowed(libc::AF_INET),
+        "supervisor can create IP sockets"
+    );
+    ensure!(
+        !socket_allowed(libc::AF_UNIX),
+        "supervisor can create Unix sockets"
+    );
+    ensure!(
+        std::fs::File::open("/etc/hosts").is_err(),
+        "supervisor can open files"
+    );
+    Ok(())
+}
+
 pub fn check() -> Result<()> {
+    ensure!(
+        std::process::Command::new(std::env::current_exe()?)
+            .arg("--check-supervisor")
+            .status()?
+            .success(),
+        "supervisor isolation failed its self-check"
+    );
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg("--check-worker")
         .status()?;
@@ -374,7 +418,7 @@ pub fn check() -> Result<()> {
         !socket_allowed(libc::AF_INET6),
         "GUI can create IPv6 sockets"
     );
-    println!("GUI, fetch worker and parser isolation checks passed");
+    println!("GUI, supervisor, fetch worker and parser isolation checks passed");
     println!("Abstract host sockets scoped by Landlock: {abstract_sockets_scoped}");
     Ok(())
 }
