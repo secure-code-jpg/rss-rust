@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ const ALLOW_LOCAL: u8 = 1;
 const ALLOW_HTTP: u8 = 4;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(26);
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(32);
+const WORKER_RSS_LIMIT_KIB: u64 = 128 * 1024;
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 const READY: &[u8] = b"\"Ready\"";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -259,6 +262,7 @@ pub struct Client {
     input: ChildStdin,
     output: ChildStdout,
     usable: bool,
+    monitor_memory: bool,
 }
 
 impl Client {
@@ -328,6 +332,7 @@ impl Client {
             input,
             output,
             usable: true,
+            monitor_memory: matches!(role, "--fetch-worker" | "--feed-parser" | "--opml-worker"),
         };
         let descriptor = client.input.as_raw_fd();
         // SAFETY: the pipe descriptor is owned by client and is valid for both calls.
@@ -339,7 +344,7 @@ impl Client {
             return Err(io::Error::last_os_error()).context("Configuring the worker input pipe");
         }
         ensure!(
-            client.receive(Instant::now() + Duration::from_secs(3), READY.len())? == READY,
+            client.receive(Instant::now() + Duration::from_secs(3), READY.len(), None)? == READY,
             "Fetch worker did not report sandbox readiness"
         );
         Ok(client)
@@ -415,23 +420,34 @@ impl Client {
             "Worker service stopped. Restart Plain RSS to use it again."
         );
         let deadline = Instant::now() + timeout;
+        let mut memory = self.monitor_memory.then(|| MemoryMonitor {
+            status: PathBuf::from(format!("/proc/{}/status", self.child.id())),
+            next_sample: Instant::now(),
+        });
         let writer = TimedWriter {
             output: &mut self.input,
             deadline,
+            memory: memory.as_mut(),
         };
         let result = write_message(writer, request)
             .context("Sending request to the isolated process")
-            .and_then(|()| self.receive(deadline, max_reply));
+            .and_then(|()| self.receive(deadline, max_reply, memory.as_mut()));
         if result.is_err() {
             self.stop();
         }
         result
     }
 
-    fn receive(&mut self, deadline: Instant, maximum: usize) -> Result<Vec<u8>> {
+    fn receive(
+        &mut self,
+        deadline: Instant,
+        maximum: usize,
+        memory: Option<&mut MemoryMonitor>,
+    ) -> Result<Vec<u8>> {
         let source = TimedReader {
             input: &mut self.output,
             deadline,
+            memory,
         };
         read_message(source, maximum)
             .context("Reading the isolated fetch process")?
@@ -456,11 +472,17 @@ impl Drop for Client {
 struct TimedReader<'a> {
     input: &'a mut ChildStdout,
     deadline: Instant,
+    memory: Option<&'a mut MemoryMonitor>,
 }
 
 impl Read for TimedReader<'_> {
     fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-        wait_for_pipe(self.input.as_raw_fd(), libc::POLLIN, self.deadline)?;
+        wait_for_pipe(
+            self.input.as_raw_fd(),
+            libc::POLLIN,
+            self.deadline,
+            self.memory.as_deref_mut(),
+        )?;
         self.input.read(target)
     }
 }
@@ -468,12 +490,18 @@ impl Read for TimedReader<'_> {
 struct TimedWriter<'a> {
     output: &'a mut ChildStdin,
     deadline: Instant,
+    memory: Option<&'a mut MemoryMonitor>,
 }
 
 impl Write for TimedWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
-            wait_for_pipe(self.output.as_raw_fd(), libc::POLLOUT, self.deadline)?;
+            wait_for_pipe(
+                self.output.as_raw_fd(),
+                libc::POLLOUT,
+                self.deadline,
+                self.memory.as_deref_mut(),
+            )?;
             match self.output.write(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return result,
@@ -486,25 +514,88 @@ impl Write for TimedWriter<'_> {
     }
 }
 
+struct MemoryMonitor {
+    status: PathBuf,
+    next_sample: Instant,
+}
+
+impl MemoryMonitor {
+    fn sample(&mut self, now: Instant) -> io::Result<()> {
+        if now < self.next_sample {
+            return Ok(());
+        }
+        self.next_sample = now + MEMORY_SAMPLE_INTERVAL;
+        let status = match std::fs::read_to_string(&self.status) {
+            Ok(status) => status,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // Exited children can have a status entry without resident pages.
+        let rss = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|line| line.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok());
+        if rss.is_some_and(|rss| rss > WORKER_RSS_LIMIT_KIB) {
+            return Err(io::Error::other(
+                "Isolated worker exceeded its resident memory budget",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn wait_for_pipe(
     descriptor: libc::c_int,
     events: libc::c_short,
     deadline: Instant,
+    mut memory: Option<&mut MemoryMonitor>,
 ) -> io::Result<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let timeout = || io::Error::new(io::ErrorKind::TimedOut, "Isolated worker timed out");
-    if remaining.is_zero() {
-        return Err(timeout());
+    loop {
+        let now = Instant::now();
+        let mut remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Isolated worker timed out",
+            ));
+        }
+        if let Some(monitor) = memory.as_deref_mut() {
+            monitor.sample(now)?;
+            remaining = remaining.min(monitor.next_sample.saturating_duration_since(now));
+        }
+        let mut poll = libc::pollfd {
+            fd: descriptor,
+            events,
+            revents: 0,
+        };
+        // SAFETY: poll points to a single live pollfd for the duration of the call.
+        match unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int + 1) } {
+            -1 => return Err(io::Error::last_os_error()),
+            0 => continue,
+            _ => return Ok(()),
+        }
     }
-    let mut poll = libc::pollfd {
-        fd: descriptor,
-        events,
-        revents: 0,
-    };
-    // SAFETY: poll points to a single live pollfd for the duration of the call.
-    match unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int + 1) } {
-        -1 => Err(io::Error::last_os_error()),
-        0 => Err(timeout()),
-        _ => Ok(()),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_memory_budget_rejects_an_over_budget_sample() -> io::Result<()> {
+        let mut status = tempfile::NamedTempFile::new()?;
+        writeln!(status, "VmRSS:\t{} kB", WORKER_RSS_LIMIT_KIB + 1)?;
+        status.flush()?;
+        let now = Instant::now();
+        let mut monitor = MemoryMonitor {
+            status: status.path().to_path_buf(),
+            next_sample: now,
+        };
+        assert_eq!(
+            monitor.sample(now).unwrap_err().to_string(),
+            "Isolated worker exceeded its resident memory budget"
+        );
+        Ok(())
     }
 }
