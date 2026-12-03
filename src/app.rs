@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,14 +41,32 @@ enum Notification {
     Fetch(Box<FetchReport>),
 }
 
+enum FetchTarget {
+    Selected(usize),
+    All,
+    Failed,
+}
+
+enum FetchProblem {
+    Failed(String),
+    NeedsLocalApproval,
+    NotStarted,
+}
+
+impl FetchProblem {
+    fn message(&self) -> &str {
+        match self {
+            Self::Failed(message) => message,
+            Self::NeedsLocalApproval => "Allow local access, then fetch this feed.",
+            Self::NotStarted => "The worker stopped before this feed could start.",
+        }
+    }
+}
+
 struct FetchReport {
     client: Client,
-    titles: Vec<(usize, String)>,
-    updated: usize,
-    failed: usize,
-    skipped: usize,
+    outcomes: Vec<(usize, Url, Result<String, FetchProblem>)>,
     stopped: bool,
-    first_error: Option<String>,
 }
 
 pub fn run(mut client: Result<Client>) -> Result<()> {
@@ -82,6 +100,8 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
         new_url: String::new(),
         busy: false,
         stop_fetch: None,
+        fetch_problems: HashMap::new(),
+        show_fetch_problems: false,
         status,
         client,
     };
@@ -111,6 +131,8 @@ struct Reader {
     new_url: String,
     busy: bool,
     stop_fetch: Option<Arc<AtomicBool>>,
+    fetch_problems: HashMap<Url, FetchProblem>,
+    show_fetch_problems: bool,
     status: Option<String>,
     client: Option<Client>,
 }
@@ -131,6 +153,9 @@ impl Reader {
 
     fn apply_subscriptions(&mut self, feeds: Vec<Subscription>) -> Result<()> {
         self.store.save_subscriptions(&feeds)?;
+        let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
+        self.fetch_problems
+            .retain(|url, _| subscribed.contains(url));
         self.subscriptions = feeds;
         Ok(())
     }
@@ -397,16 +422,26 @@ impl Reader {
         });
     }
 
-    fn fetch(&mut self, selected: Option<usize>) {
-        if self.busy {
+    fn fetch(&mut self, target: FetchTarget) {
+        if self.busy || self.client.is_none() {
             return;
         }
-        let Some(mut client) = self.client.take() else {
+        let subscriptions: Vec<_> = self
+            .subscriptions
+            .iter()
+            .enumerate()
+            .filter(|(index, feed)| match target {
+                FetchTarget::Selected(selected) => *index == selected,
+                FetchTarget::All => true,
+                FetchTarget::Failed => matches!(
+                    self.fetch_problems.get(&feed.url),
+                    Some(FetchProblem::Failed(_))
+                ),
+            })
+            .map(|(index, feed)| (index, feed.clone()))
+            .collect();
+        let Some(mut client) = self.client.take_if(|_| !subscriptions.is_empty()) else {
             return;
-        };
-        let subscriptions: Vec<_> = match selected {
-            Some(index) => vec![(index, self.subscriptions[index].clone())],
-            None => self.subscriptions.iter().cloned().enumerate().collect(),
         };
         let proxy = self.proxy.clone();
         let store = self.store.clone();
@@ -415,64 +450,48 @@ impl Reader {
         self.busy = true;
         self.status = Some(format!("Fetching {} feeds…", subscriptions.len()));
         std::thread::spawn(move || {
-            let mut titles = Vec::new();
-            let mut updated = 0;
-            let mut failed = 0;
-            let mut skipped = 0;
-            let mut first_error = None;
+            let count = subscriptions.len();
+            let mut outcomes = Vec::with_capacity(count);
             let mut stopped = false;
             let mut cache = store.cache_writer();
-            for (position, (index, subscription)) in subscriptions.iter().enumerate() {
+            for (position, (index, subscription)) in subscriptions.into_iter().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     stopped = true;
                     break;
                 }
-                if !subscription.local_access && crate::feed::local_candidate(&subscription.url) {
-                    skipped += 1;
-                    continue;
-                }
-                let host = subscription.url.host_str().unwrap_or("feed");
-                let progress =
-                    format!("Fetching {}/{} · {host}", position + 1, subscriptions.len(),);
-                let _ = proxy.send_event(Notification::FetchProgress(progress));
-                let result = cache
-                    .as_mut()
-                    .map_err(|error| anyhow::anyhow!("Could not open article cache: {error:#}"))
-                    .and_then(|cache| {
-                        let feed = client.fetch(
-                            &subscription.url,
-                            subscription.local_access,
-                            subscription.allow_http,
-                        )?;
-                        let title = feed.title.clone();
-                        cache.save_feed(&subscription.url, feed)?;
-                        Ok(title)
-                    });
-                match result {
-                    Ok(title) => {
-                        updated += 1;
-                        if subscription.title.is_empty() && !title.is_empty() {
-                            titles.push((*index, title));
-                        }
-                    }
-                    Err(error) => {
-                        failed += 1;
-                        first_error.get_or_insert_with(|| format!("{host} · {error:#}"));
-                    }
-                }
-                if !client.is_usable() {
-                    failed += subscriptions.len() - position - 1;
-                    break;
-                }
+                let result = if !client.is_usable() {
+                    Err(FetchProblem::NotStarted)
+                } else if !subscription.local_access
+                    && crate::feed::local_candidate(&subscription.url)
+                {
+                    Err(FetchProblem::NeedsLocalApproval)
+                } else {
+                    let host = subscription.url.host_str().unwrap_or("feed");
+                    let progress = format!("Fetching {}/{} · {host}", position + 1, count);
+                    let _ = proxy.send_event(Notification::FetchProgress(progress));
+                    cache
+                        .as_mut()
+                        .map_err(|error| anyhow::anyhow!("Could not open article cache: {error:#}"))
+                        .and_then(|cache| {
+                            let feed = client.fetch(
+                                &subscription.url,
+                                subscription.local_access,
+                                subscription.allow_http,
+                            )?;
+                            let title = feed.title.clone();
+                            cache.save_feed(&subscription.url, feed)?;
+                            Ok(title)
+                        })
+                        .map_err(|error| {
+                            FetchProblem::Failed(crate::feed::clean_title(&format!("{error:#}")))
+                        })
+                };
+                outcomes.push((index, subscription.url, result));
             }
             let _ = proxy.send_event(Notification::Fetch(Box::new(FetchReport {
                 client,
-                titles,
-                updated,
-                failed,
-                skipped,
+                outcomes,
                 stopped,
-                first_error,
             })));
         });
     }
@@ -506,25 +525,49 @@ impl Reader {
             Notification::Fetch(report) => {
                 let FetchReport {
                     client,
-                    titles,
-                    updated,
-                    failed,
-                    skipped,
+                    outcomes,
                     stopped,
-                    first_error,
                 } = *report;
                 self.stop_fetch = None;
                 self.client = client.is_usable().then_some(client);
+                let mut titles = Vec::new();
+                let mut updated = 0;
+                let mut failed = 0;
+                let mut skipped = 0;
+                let mut not_started = 0;
+                let mut refresh_selection = false;
+                for (index, url, outcome) in outcomes {
+                    match outcome {
+                        Ok(title) => {
+                            updated += 1;
+                            self.fetch_problems.remove(&url);
+                            refresh_selection |= self.selected_feed == Some(index);
+                            if self.subscriptions[index].title.is_empty() && !title.is_empty() {
+                                titles.push((index, title));
+                            }
+                        }
+                        Err(problem) => {
+                            match problem {
+                                FetchProblem::Failed(_) => failed += 1,
+                                FetchProblem::NeedsLocalApproval => skipped += 1,
+                                FetchProblem::NotStarted => not_started += 1,
+                            }
+                            self.fetch_problems.insert(url, problem);
+                            self.show_fetch_problems = true;
+                        }
+                    }
+                }
                 let mut status = format!("Fetched {updated} · Failed {failed}");
                 if skipped > 0 {
                     status.push_str(&format!(" · {skipped} local feeds need approval"));
                 }
-                if stopped {
-                    status.push_str(" · Stopped");
+                if not_started > 0 {
+                    status.push_str(&format!(" · {not_started} not started"));
                 }
-                if let Some(error) = first_error {
-                    status.push_str(" · ");
-                    status.push_str(&error);
+                if self.client.is_none() {
+                    status.push_str(" · Restart Plain RSS to resume fetching");
+                } else if stopped {
+                    status.push_str(" · Stopped");
                 }
                 if !titles.is_empty() {
                     let mut feeds = self.subscriptions.clone();
@@ -535,7 +578,7 @@ impl Reader {
                         status.push_str(&format!(" · Could not save feed titles ({error:#})"));
                     }
                 }
-                if let Some(index) = self.selected_feed {
+                if refresh_selection && let Some(index) = self.selected_feed {
                     let article_id = self
                         .selected_article
                         .map(|article| self.cache.articles[article].id.clone());
@@ -571,7 +614,10 @@ impl Reader {
                         .clicked()
                         || (field.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                    if submit && let Err(error) = self.add() {
+                    if !self.busy
+                        && submit
+                        && let Err(error) = self.add()
+                    {
                         self.status = Some(format!("{error:#}"));
                     }
                     ui.separator();
@@ -583,7 +629,7 @@ impl Reader {
                         .clicked()
                         && let Some(index) = self.selected_feed
                     {
-                        self.fetch(Some(index));
+                        self.fetch(FetchTarget::Selected(index));
                     }
                     if ui
                         .add_enabled(
@@ -592,7 +638,7 @@ impl Reader {
                         )
                         .clicked()
                     {
-                        self.fetch(None);
+                        self.fetch(FetchTarget::All);
                     }
                     if ui
                         .add_enabled(self.client.is_some(), egui::Button::new("Import XML"))
@@ -633,11 +679,8 @@ impl Reader {
             self.status = Some(format!("{error:#}"));
         }
 
-        if let Some(status) = &self.status {
-            egui::Panel::bottom("status").show(root, |ui| {
-                ui.add(Label::new(status).wrap_mode(TextWrapMode::Truncate))
-                    .on_hover_text(status);
-            });
+        if self.status.is_some() || !self.fetch_problems.is_empty() {
+            egui::Panel::bottom("status").show(root, |ui| self.fetch_status(ui));
         }
 
         egui::Panel::left("feeds")
@@ -786,6 +829,64 @@ impl Reader {
                 ui.label("Select an article to read it.");
             }
         });
+    }
+
+    fn fetch_status(&mut self, ui: &mut egui::Ui) {
+        let failures = self
+            .fetch_problems
+            .values()
+            .filter(|problem| matches!(problem, FetchProblem::Failed(_)))
+            .count();
+        ui.horizontal_wrapped(|ui| {
+            if let Some(status) = &self.status {
+                ui.add(Label::new(status).wrap_mode(TextWrapMode::Truncate))
+                    .on_hover_text(status);
+            }
+            if self.fetch_problems.is_empty() {
+                return;
+            }
+            ui.toggle_value(
+                &mut self.show_fetch_problems,
+                format!("Fetch issues ({})", self.fetch_problems.len()),
+            );
+            if failures > 0
+                && ui
+                    .add_enabled(
+                        !self.busy && self.client.is_some(),
+                        egui::Button::new(format!("Retry failed ({failures})")),
+                    )
+                    .clicked()
+            {
+                self.fetch(FetchTarget::Failed);
+            }
+        });
+        if !self.show_fetch_problems || self.fetch_problems.is_empty() {
+            return;
+        }
+
+        let mut selected = None;
+        ScrollArea::vertical()
+            .id_salt("fetch-issues")
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for (index, feed) in self.subscriptions.iter().enumerate() {
+                    let Some(problem) = self.fetch_problems.get(&feed.url) else {
+                        continue;
+                    };
+                    let title = if feed.title.is_empty() {
+                        feed.url.as_str()
+                    } else {
+                        &feed.title
+                    };
+                    if ui.link(title).on_hover_text(feed.url.as_str()).clicked() {
+                        selected = Some(index);
+                    }
+                    ui.label(problem.message());
+                }
+            });
+        if let Some(index) = selected {
+            self.select_feed(index);
+        }
     }
 
     fn article_controls(&mut self, ui: &mut egui::Ui) {

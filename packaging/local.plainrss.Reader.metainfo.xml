@@ -16,6 +16,9 @@
   </description>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.7" date="2026-12-03">
+      <description><p>Added per-feed fetch results and retry, restricted the worker launcher, and added automatic checks for finished Flatpak bundles.</p></description>
+    </release>
     <release version="0.1.6" date="2026-12-03">
       <description><p>Embedded AppStream catalog metadata so software centers can show the GPLv3 license for the downloadable Flatpak.</p></description>
     </release>

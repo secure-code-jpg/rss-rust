@@ -5,7 +5,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 - Reads RSS and Atom. Import merges subscriptions by URL. Import and export use OPML 2.0 XML with either a `.xml` or `.opml` filename. Export contains subscription titles and URLs.
 - To follow public Mastodon posts, paste a profile URL such as `https://mastodon.social/@Mastodon` or its `.rss` URL. Plain RSS uses the profile's RSS endpoint without visiting the profile page. Posts without a headline use a preview of the post text.
 - Stores subscriptions and up to 60 articles per feed in private app storage with a 64 MiB total article cache. The reader keeps the selected feed in memory and works offline with cached articles.
-- **Fetch selected** updates the current feed. **Fetch all** processes the list sequentially and can stop after the current feed. Only the feed itself is requested. Article links, images, enclosures, and other embedded media are ignored.
+- **Fetch selected** updates the current feed. **Fetch all** processes the list sequentially and can stop after the current feed. The results list shows which feeds failed and why. Use **Retry failed** to retry only those feeds. Failed fetches leave cached articles available. Only the feed itself is requested. Article links, images, enclosures, and other embedded media are ignored.
 - Articles show **New**, **Unread**, or **Read**. New means the article first appeared in the latest fetch. Opening an article marks it read. Use **Mark unread** to change it back. The most recent 1,024 article statuses per feed survive restarts and refetches.
 - Use **Delete article** for an open article. Choose **Select articles** to pick multiple rows, or **Select all** to delete all cached articles in the feed. **Remove** deletes the selected subscription and its cache. **Ctrl+Z** or **Undo deletion** restores the latest deletion. A bulk deletion counts as one action. The app keeps the latest five actions in memory until you quit.
 - Deleted article titles and text are removed from the cache. The app keeps an opaque identifier so the article stays gone on future fetches, with room for 8,192 saved deletions per feed. Feeds that supply neither an article ID nor a stable link use the displayed content as the identifier.
@@ -15,7 +15,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.6-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-0.1.7-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
@@ -26,13 +26,13 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
 1. Install the build tools. Use Cargo and Rust 1.95 or newer. `rustc --version` shows your current version.
 
    ```sh
-   sudo dnf install flatpak flatpak-builder appstream-compose git cargo rust
+   sudo dnf install flatpak flatpak-builder appstream-compose dbus-tools python3 git cargo rust
    ```
 
 2. Clone the release you want to build and set up the Flatpak build runtime.
 
    ```sh
-   git clone --branch v0.1.6 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
+   git clone --branch v0.1.7 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
    cd plain-rss
    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
    flatpak install --user flathub \
@@ -41,7 +41,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
      org.freedesktop.Sdk.Extension.rust-stable//26.08
    ```
 
-   You can also unpack `plain-rss-0.1.6-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
+   You can also unpack `plain-rss-0.1.7-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
 
 3. Build the bundle, then install and launch it in a Plasma Wayland session.
 
@@ -52,7 +52,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
    flatpak run local.plainrss.Reader
    ```
 
-   The build script copies the exact dependencies from `Cargo.lock` into a temporary staging directory and compiles inside the SDK with Cargo offline. Allow internet access to download the SDK and source crates. The resulting `.flatpak` is written to the project directory.
+   The build script copies the exact dependencies from `Cargo.lock` into a temporary staging directory and compiles inside the SDK with Cargo offline. Allow internet access to download the SDK and source crates. The resulting `.flatpak` is written to the project directory. The script checks the finished bundle’s embedded license and installs it in a temporary test installation to verify permissions, sandbox startup, local fetch, and OPML import. The temporary installation can download the runtime if it is unavailable system-wide.
 
 4. Check the installed permissions and sandbox from the terminal.
 
@@ -67,7 +67,7 @@ For a native build, run `cargo build --release --locked` and launch in a Wayland
 
 The Flatpak asks for network access and a Wayland socket. File access is granted through the system picker for the selected files. The app uses shared-memory software rendering, redraws on demand, and pins its processes and threads to the same logical CPU permitted by Linux.
 
-The GUI uses a seccomp allowlist for Wayland, the desktop portal, local app storage, and its thread runtime. It can create Unix sockets for desktop IPC. A separate supervisor relays bounded requests with networking, file opens, and process creation blocked. It starts a trusted launcher before installing its filter. The launcher retains the permissions needed to start and reap workers. Run `--check-sandbox` to check the policies. Landlock can also restrict the GUI's use of abstract Unix sockets on supported kernels.
+The GUI uses a seccomp allowlist for Wayland, the desktop portal, local app storage, and its thread runtime. It can create Unix sockets for desktop IPC. A separate supervisor relays bounded requests with networking, file opens, and process creation blocked. It starts a trusted launcher before installing its filter. The launcher uses a seccomp allowlist inherited by its workers. It retains read-only configuration access, process startup and cleanup, and the IPv4 socket operations required during downloads. Run `--check-sandbox` to check the policies. Landlock can also restrict the GUI's use of abstract Unix sockets on supported kernels.
 
 Each fetch starts an IPv4 download worker with a shared DNS and HTTP deadline. The worker allows TCP and UDP sockets for the protocols it uses. A redirect may use port 80, port 443, or the original fetch port. Where Landlock supports the rules, the kernel adds port restrictions for feed connections, DNS, and the configured proxy. The downloader reads resolver and certificate configuration before giving up file opens.
 

@@ -1,6 +1,6 @@
 [package]
 name = "plain-rss"
-version = "0.1.6"
+version = "0.1.7"
 license = "GPL-3.0-only"
 repository = "https://github.com/secure-code-jpg/rss-rust"
 edition = "2024"
