@@ -29,3 +29,6 @@ if [ ! -s "$stage/build/files/share/app-info/xmls/$app_id.xml.gz" ]; then
 fi
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
     "$stage/repo" "$destination" "$app_id" master
+
+version=$(sed -n 's/^version = "\([0-9][^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+dbus-run-session -- python3 "$project/packaging/verify-flatpak.py" "$destination" "$version"
