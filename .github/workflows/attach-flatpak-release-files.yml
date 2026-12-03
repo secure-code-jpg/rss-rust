@@ -1,0 +1,35 @@
+name: Attach Flatpak release files
+
+on:
+  push:
+    branches: [release-files/v0.1.8]
+    paths: [.github/workflows/attach-flatpak-release-files.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'secure-code-jpg/rss-rust'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify and attach the published build files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          attach() {
+            local version="$1" ref="$2" bundle_sha="$3" source_sha="$4"
+            local bundle="plain-rss-$version-linux-x86_64.flatpak"
+            local source="plain-rss-$version-source.tar.gz"
+            local base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$ref/downloads"
+            curl --fail --silent --show-error --retry 2 --max-time 30 "$base/$bundle" -o "$bundle"
+            curl --fail --silent --show-error --retry 2 --max-time 30 "$base/$source" -o "$source"
+            printf '%s  %s\n' "$bundle_sha" "$bundle" "$source_sha" "$source" | sha256sum --check
+            gh release upload "v$version" "$bundle" "$source" --repo "$GITHUB_REPOSITORY"
+          }
+
+          attach 0.1.8 62d163eed9fcb0260abc5b1503b0037d9d632ac3c6902529cb69449d7caca545 76a38a18219e4f4029f25b613a416bd17e2f51914c486149eec0b35cc09eb311 7c8efa1e62375a048313973895d0fbcc6707c7548156a4149a71351a04d2990e
