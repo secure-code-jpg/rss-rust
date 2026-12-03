@@ -147,11 +147,55 @@ fn make_nondumpable() -> Result<()> {
     Ok(())
 }
 
+const WORKER_CPU_SECONDS: libc::rlim_t = 5;
+const WORKER_EXTRA_ADDRESS_SPACE: libc::rlim_t = 192 * 1024 * 1024;
+
+fn worker_limits() -> Result<()> {
+    // Limit growth above the process's starting mappings. A preloaded allocator
+    // can reserve a large virtual range before the worker enters main.
+    let statm =
+        std::fs::read_to_string("/proc/self/statm").context("reading worker address space")?;
+    let pages: libc::rlim_t = statm
+        .split_whitespace()
+        .next()
+        .context("missing worker address space")?
+        .parse()?;
+    // SAFETY: sysconf takes a selector and returns the system page size.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    ensure!(page_size > 0, "Invalid system page size");
+    let virtual_limit = pages
+        .saturating_mul(page_size as libc::rlim_t)
+        .saturating_add(WORKER_EXTRA_ADDRESS_SPACE);
+    cap_resource(libc::RLIMIT_CPU, WORKER_CPU_SECONDS).context("limiting worker CPU time")?;
+    cap_resource(libc::RLIMIT_AS, virtual_limit).context("limiting worker virtual memory")?;
+    Ok(())
+}
+
+fn cap_resource(resource: libc::__rlimit_resource_t, maximum: libc::rlim_t) -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is a valid, writable rlimit for the duration of this call.
+    if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    limit.rlim_max = limit.rlim_max.min(maximum);
+    limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
+    // SAFETY: limit is a valid rlimit for the duration of this call.
+    if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn restrict_worker() -> Result<()> {
+    worker_limits()?;
     restrict_worker_policy(None, false)
 }
 
 pub fn restrict_downloader() -> Result<()> {
+    worker_limits()?;
     restrict_worker_policy(None, true)
 }
 
@@ -162,14 +206,7 @@ pub fn restrict_supervisor(launcher_pid: u32) -> Result<()> {
 
 fn restrict_worker_policy(launcher_pid: Option<u32>, downloader: bool) -> Result<()> {
     make_nondumpable()?;
-    let limit = libc::rlimit {
-        rlim_cur: 32,
-        rlim_max: 32,
-    };
-    // SAFETY: limit is a valid rlimit for the duration of this call.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(io::Error::last_os_error()).context("limiting worker file descriptors");
-    }
+    cap_resource(libc::RLIMIT_NOFILE, 32).context("limiting worker file descriptors")?;
 
     // The single-threaded worker needs memory, pipes, a clock, DNS and TCP.
     // Everything else, including process creation and Unix sockets, defaults to EPERM.
