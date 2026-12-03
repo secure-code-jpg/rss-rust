@@ -15,7 +15,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.4-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-0.1.5-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
@@ -32,7 +32,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
 2. Clone the release you want to build and set up the Flatpak build runtime.
 
    ```sh
-   git clone --branch v0.1.4 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
+   git clone --branch v0.1.5 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
    cd plain-rss
    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
    flatpak install --user flathub \
@@ -41,7 +41,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
      org.freedesktop.Sdk.Extension.rust-stable//26.08
    ```
 
-   You can also unpack `plain-rss-0.1.4-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
+   You can also unpack `plain-rss-0.1.5-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
 
 3. Build the bundle, then install and launch it in a Plasma Wayland session.
 
@@ -67,9 +67,11 @@ For a native build, run `cargo build --release --locked` and launch in a Wayland
 
 The Flatpak asks for network access and a Wayland socket. File access is granted through the system picker for the selected files. The app uses shared-memory software rendering, redraws on demand, and pins its processes and threads to the same logical CPU permitted by Linux.
 
-The GUI uses Unix sockets for Wayland and the desktop portal. A seccomp filter blocks it from creating IP sockets. On kernels with Landlock support for abstract Unix socket scoping, the GUI also gives up access to abstract host sockets. Run `--check-sandbox` to see which protections are available.
+The GUI uses a seccomp allowlist for Wayland, the desktop portal, local app storage, and its thread runtime. It can create Unix sockets for desktop IPC. A separate supervisor relays bounded requests with networking, file opens, and process creation blocked. It starts a trusted launcher before installing its filter. The launcher retains the permissions needed to start and reap workers. Run `--check-sandbox` to check the policies. Landlock can also restrict the GUI's use of abstract Unix sockets on supported kernels.
 
-Each feed uses a fresh process with a shared DNS and HTTP deadline. The worker loads resolver and certificate configuration before seccomp disables file access. It closes the transport and gives up networking before decompressing or parsing RSS or Atom. The GUI reads only the selected OPML file and sends its bytes to a separate worker with filesystem and network access disabled. The workers send bounded records over pipes with deadlines for writes and reads. A failed or timed-out fetch worker does not stop the rest of a batch.
+Each fetch starts an IPv4 download worker with a shared DNS and HTTP deadline. The worker allows TCP and UDP sockets for the protocols it uses. A redirect may use port 80, port 443, or the original fetch port. Where Landlock supports the rules, the kernel adds port restrictions for feed connections, DNS, and the configured proxy. The downloader reads resolver and certificate configuration before giving up file opens.
+
+The supervisor arranges for a separate, offline parser to receive the bounded download and turn it into article records. A separate offline worker also parses OPML bytes read by the GUI. Disposable workers have pipe deadlines, a five-second CPU limit, and at most 192 MiB of additional virtual address space above their startup mappings. That memory limit measures address-space growth, including when a preloaded allocator reserves address space during startup. A failed or timed-out worker leaves the launcher available for later requests.
 
 Downloads, decompressed feed bodies, and normalized XML are each limited to 4 MiB. Feed and OPML parsers work on UTF-8 after decoding the input, reject DTDs and misplaced XML declarations, and limit attributes on each element.
 

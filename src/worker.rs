@@ -345,6 +345,10 @@ impl Client {
         Ok(client)
     }
 
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn is_usable(&self) -> bool {
         self.usable
     }

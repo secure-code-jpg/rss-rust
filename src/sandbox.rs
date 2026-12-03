@@ -10,7 +10,6 @@ use seccompiler::{
     SeccompRule, apply_filter,
 };
 
-const SOCKETS: [i64; 2] = [libc::SYS_socket, libc::SYS_socketpair];
 const DENIED: SeccompAction = SeccompAction::Errno(libc::EPERM as u32);
 
 fn condition(argument: u8, comparison: SeccompCmpOp, value: i32) -> Result<SeccompCondition> {
@@ -64,32 +63,195 @@ pub fn pin_to_one_cpu() -> Result<()> {
     Ok(())
 }
 
-pub fn restrict_gui() -> Result<bool> {
-    let mut rules = BTreeMap::new();
-    for syscall in SOCKETS {
+pub fn restrict_gui(supervisor_pid: Option<u32>) -> Result<bool> {
+    // Desktop IPC, rendering, application storage and the Rust thread runtime.
+    let mut rules: BTreeMap<_, _> = [
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_readv,
+        libc::SYS_writev,
+        libc::SYS_pread64,
+        libc::SYS_pwrite64,
+        libc::SYS_close,
+        libc::SYS_fcntl,
+        libc::SYS_flock,
+        libc::SYS_fstat,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_lseek,
+        libc::SYS_openat,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        libc::SYS_readlinkat,
+        libc::SYS_getdents64,
+        libc::SYS_getcwd,
+        libc::SYS_mkdirat,
+        libc::SYS_unlinkat,
+        libc::SYS_renameat,
+        libc::SYS_renameat2,
+        libc::SYS_fchmod,
+        libc::SYS_ftruncate,
+        libc::SYS_fsync,
+        libc::SYS_fdatasync,
+        libc::SYS_brk,
+        libc::SYS_mmap,
+        libc::SYS_munmap,
+        libc::SYS_mprotect,
+        libc::SYS_mremap,
+        libc::SYS_madvise,
+        libc::SYS_memfd_create,
+        libc::SYS_pkey_alloc,
+        libc::SYS_pkey_free,
+        libc::SYS_pkey_mprotect,
+        libc::SYS_futex,
+        libc::SYS_futex_waitv,
+        libc::SYS_sched_getaffinity,
+        libc::SYS_sched_yield,
+        libc::SYS_restart_syscall,
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_sigaltstack,
+        libc::SYS_set_robust_list,
+        libc::SYS_rseq,
+        libc::SYS_getuid,
+        libc::SYS_geteuid,
+        libc::SYS_getgid,
+        libc::SYS_getegid,
+        libc::SYS_getresuid,
+        libc::SYS_getresgid,
+        libc::SYS_getpid,
+        libc::SYS_gettid,
+        libc::SYS_getrandom,
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_nanosleep,
+        libc::SYS_gettimeofday,
+        libc::SYS_nanosleep,
+        libc::SYS_ppoll,
+        libc::SYS_pselect6,
+        libc::SYS_epoll_create1,
+        libc::SYS_epoll_ctl,
+        libc::SYS_epoll_pwait,
+        libc::SYS_epoll_pwait2,
+        libc::SYS_eventfd2,
+        libc::SYS_timerfd_create,
+        libc::SYS_timerfd_settime,
+        libc::SYS_pipe2,
+        libc::SYS_dup,
+        libc::SYS_dup3,
+        libc::SYS_connect,
+        libc::SYS_getsockname,
+        libc::SYS_getpeername,
+        libc::SYS_getsockopt,
+        libc::SYS_setsockopt,
+        libc::SYS_sendmsg,
+        libc::SYS_recvmsg,
+        libc::SYS_sendto,
+        libc::SYS_recvfrom,
+        libc::SYS_shutdown,
+        libc::SYS_wait4,
+        libc::SYS_waitid,
+        libc::SYS_pidfd_open,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+    ]
+    .into_iter()
+    .map(|syscall| (syscall, Vec::new()))
+    .collect();
+    #[cfg(target_arch = "x86_64")]
+    rules.extend(
+        [
+            libc::SYS_access,
+            libc::SYS_poll,
+            libc::SYS_mkdir,
+            libc::SYS_unlink,
+            libc::SYS_readlink,
+            libc::SYS_rename,
+            libc::SYS_dup2,
+            libc::SYS_arch_prctl,
+        ]
+        .into_iter()
+        .map(|syscall| (syscall, Vec::new())),
+    );
+
+    for syscall in [libc::SYS_socket, libc::SYS_socketpair] {
         rules.insert(
             syscall,
             vec![SeccompRule::new(vec![condition(
                 0,
-                SeccompCmpOp::Ne,
+                SeccompCmpOp::Eq,
                 libc::AF_UNIX,
             )?])?],
         );
     }
-    for syscall in [
-        libc::SYS_io_uring_setup,
-        libc::SYS_io_uring_enter,
-        libc::SYS_io_uring_register,
-        libc::SYS_ptrace,
-        libc::SYS_pidfd_getfd,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-        libc::SYS_execve,
-        libc::SYS_execveat,
-        libc::SYS_sched_setaffinity,
-    ] {
-        rules.insert(syscall, Vec::new());
+    let thread_flags = libc::CLONE_VM
+        | libc::CLONE_FS
+        | libc::CLONE_FILES
+        | libc::CLONE_SIGHAND
+        | libc::CLONE_THREAD
+        | libc::CLONE_SYSVSEM
+        | libc::CLONE_SETTLS
+        | libc::CLONE_PARENT_SETTID
+        | libc::CLONE_CHILD_CLEARTID
+        | libc::CLONE_CHILD_SETTID;
+    rules.insert(
+        libc::SYS_clone,
+        vec![SeccompRule::new(vec![condition(
+            0,
+            SeccompCmpOp::MaskedEq((!thread_flags | libc::CLONE_THREAD) as u32 as u64),
+            libc::CLONE_THREAD,
+        )?])?],
+    );
+    // Seccomp cannot inspect clone3's structure. Returning ENOSYS lets libc
+    // use clone with the thread flags checked above.
+    rules.insert(libc::SYS_clone3, Vec::new());
+    install(
+        BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+    )?;
+    rules.insert(
+        libc::SYS_prctl,
+        [
+            libc::PR_SET_NAME,
+            libc::PR_GET_NAME,
+            libc::PR_CAPBSET_READ,
+            libc::PR_GET_NO_NEW_PRIVS,
+        ]
+        .into_iter()
+        .map(|operation| {
+            Ok(SeccompRule::new(vec![condition(
+                0,
+                SeccompCmpOp::Eq,
+                operation,
+            )?])?)
+        })
+        .collect::<Result<Vec<_>>>()?,
+    );
+    rules.insert(
+        libc::SYS_prlimit64,
+        vec![SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Eq, 0)?,
+            SeccompCondition::new(2, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, 0)?,
+        ])?],
+    );
+    if let Some(pid) = supervisor_pid {
+        rules.insert(
+            libc::SYS_kill,
+            vec![SeccompRule::new(vec![
+                condition(0, SeccompCmpOp::Eq, pid as i32)?,
+                condition(1, SeccompCmpOp::Eq, libc::SIGKILL)?,
+            ])?],
+        );
     }
+    rules.insert(
+        libc::SYS_tgkill,
+        vec![SeccompRule::new(vec![condition(
+            0,
+            SeccompCmpOp::Eq,
+            std::process::id() as i32,
+        )?])?],
+    );
     #[cfg(target_arch = "x86_64")]
     deny_x32()?;
     // Filesystem-backed Wayland and portal sockets continue to work. A recent
@@ -99,7 +261,7 @@ pub fn restrict_gui() -> Result<bool> {
         .and_then(|ruleset| ruleset.create())
         .and_then(|ruleset| ruleset.restrict_self())
         .is_ok_and(|status| status.ruleset == RulesetStatus::FullyEnforced);
-    install(rules, SeccompAction::Allow, DENIED)?;
+    install(rules, DENIED, SeccompAction::Allow)?;
     Ok(abstract_sockets_scoped)
 }
 
@@ -484,7 +646,7 @@ pub fn check() -> Result<()> {
         status.success(),
         "fetch worker isolation failed its self-check"
     );
-    let abstract_sockets_scoped = restrict_gui()?;
+    let abstract_sockets_scoped = restrict_gui(None)?;
     ensure!(
         socket_allowed(libc::AF_UNIX),
         "GUI cannot create desktop sockets"

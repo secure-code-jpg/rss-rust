@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         Some("--check-worker") => sandbox::check_worker(),
         _ => {
             let client = worker::Client::start();
-            sandbox::restrict_gui()?;
+            sandbox::restrict_gui(client.as_ref().ok().map(worker::Client::process_id))?;
             app::run(client)
         }
     }
