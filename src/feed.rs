@@ -436,6 +436,26 @@ pub fn profile_feed_url(mut url: Url) -> Result<Url> {
     crate::store::feed_url(url.as_str())
 }
 
+pub fn public_http_candidate(url: &Url) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host(), Some(Host::Domain(_) | Host::Ipv4(_)))
+        && !local_candidate(url)
+}
+
+fn initial_fetch_url(original: &Url, allow_http: bool) -> Result<Url> {
+    let mut url = profile_feed_url(original.clone())?;
+    if public_http_candidate(original) && !allow_http {
+        url.set_scheme("https")
+            .map_err(|()| anyhow::anyhow!("Could not upgrade feed URL to HTTPS"))?;
+    }
+    Ok(url)
+}
+
+fn http_permitted(original: &Url, current: &Url, allow_local: bool, allow_http: bool) -> bool {
+    current.scheme() == "https"
+        || (current.origin() == original.origin() && (allow_local || allow_http))
+}
+
 fn redirect_url(current: &Url, location: &str) -> Result<Url> {
     let next = current.join(location).context("Invalid feed redirect")?;
     let next = crate::store::feed_url(next.as_str())?;
@@ -480,9 +500,10 @@ impl Network {
         }
     }
 
-    pub fn fetch(&self, original: &Url, local_access: bool) -> Result<Feed> {
+    pub fn fetch(&self, original: &Url, local_access: bool, allow_http: bool) -> Result<Feed> {
         let deadline = Instant::now() + Duration::from_secs(22);
-        let mut url = profile_feed_url(original.clone())?;
+        let allow_http = allow_http && public_http_candidate(original);
+        let mut url = initial_fetch_url(original, allow_http)?;
         for hop in 0..=4 {
             ensure!(
                 !matches!(url.host(), Some(Host::Ipv6(_))),
@@ -493,6 +514,10 @@ impl Network {
             ensure!(
                 !local_candidate(&url) || allow_local,
                 "This local feed requires approval"
+            );
+            ensure!(
+                http_permitted(original, &url, allow_local, allow_http),
+                "Unencrypted redirects to another origin are blocked"
             );
             let host = url.host_str().context("Feed URL has no host")?;
             let port = url
@@ -684,6 +709,28 @@ impl Resolver for RequestResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_http_upgrades_and_exceptions_stay_on_the_original_origin() -> Result<()> {
+        let public = Url::parse("http://example.org/feed")?;
+        let upgraded = initial_fetch_url(&public, false)?;
+        assert_eq!(upgraded.as_str(), "https://example.org/feed");
+        assert_eq!(initial_fetch_url(&public, true)?, public);
+        assert!(http_permitted(&public, &upgraded, false, false));
+        assert!(!http_permitted(&public, &public, false, false));
+        assert!(http_permitted(&public, &public.join("/next")?, false, true));
+        assert!(!http_permitted(
+            &public,
+            &public.join("http://example.org:8080/next")?,
+            false,
+            true
+        ));
+
+        let local = Url::parse("http://localhost:9000/feed")?;
+        assert_eq!(initial_fetch_url(&local, false)?, local);
+        assert!(http_permitted(&local, &local, true, false));
+        Ok(())
+    }
 
     #[test]
     fn mastodon_profile_changes_only_the_path() -> Result<()> {

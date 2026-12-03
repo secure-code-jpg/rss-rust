@@ -151,6 +151,7 @@ impl Reader {
             url,
             title: String::new(),
             local_access: false,
+            allow_http: false,
         });
         self.apply_subscriptions(feeds)?;
         self.new_url.clear();
@@ -330,6 +331,26 @@ impl Reader {
         Ok(())
     }
 
+    fn set_http_access(&mut self, index: usize, enabled: bool) -> Result<()> {
+        let mut feeds = self.subscriptions.clone();
+        let feed = &mut feeds[index];
+        ensure!(
+            crate::feed::public_http_candidate(&feed.url),
+            "Select a public HTTP feed"
+        );
+        feed.allow_http = enabled;
+        self.apply_subscriptions(feeds)?;
+        self.status = Some(
+            if enabled {
+                "HTTP approved for this feed"
+            } else {
+                "HTTPS required for this feed"
+            }
+            .to_owned(),
+        );
+        Ok(())
+    }
+
     fn file_dialog(&mut self, window: Arc<Window>, importing: bool) {
         if self.busy {
             return;
@@ -418,7 +439,11 @@ impl Reader {
                     .as_mut()
                     .map_err(|error| anyhow::anyhow!("Could not open article cache: {error:#}"))
                     .and_then(|cache| {
-                        let feed = client.fetch(&subscription.url, subscription.local_access)?;
+                        let feed = client.fetch(
+                            &subscription.url,
+                            subscription.local_access,
+                            subscription.allow_http,
+                        )?;
                         let title = feed.title.clone();
                         cache.save_feed(&subscription.url, feed)?;
                         Ok(title)
@@ -647,6 +672,16 @@ impl Reader {
                             .on_hover_text(subscription.url.as_str())
                             .clicked()
                             && let Err(error) = self.set_local_access(index, !approved)
+                        {
+                            self.status = Some(format!("{error:#}"));
+                        }
+                    } else if crate::feed::public_http_candidate(&subscription.url) {
+                        let approved = subscription.allow_http;
+                        let label = if approved { "Require HTTPS" } else { "Allow HTTP for this feed" };
+                        if ui.add_enabled(!self.busy, egui::Button::new(label))
+                            .on_hover_text("HTTP traffic is unencrypted. This permission applies only to this feed's origin.")
+                            .clicked()
+                            && let Err(error) = self.set_http_access(index, !approved)
                         {
                             self.status = Some(format!("{error:#}"));
                         }

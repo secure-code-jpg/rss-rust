@@ -15,6 +15,8 @@ const MAX_FETCH_REQUEST: usize = store::MAX_URL + 1;
 const MAX_IMPORT_REQUEST: usize = xml::MAX_BYTES + 1;
 const MAX_IMPORT_REPLY: usize = xml::MAX_BYTES;
 const IMPORT_OPML: u8 = 2;
+const ALLOW_LOCAL: u8 = 1;
+const ALLOW_HTTP: u8 = 4;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(26);
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(32);
 const READY: &[u8] = b"\"Ready\"";
@@ -101,9 +103,20 @@ pub fn serve_worker() -> Result<()> {
     };
     let result = (|| {
         let (&approval, address) = request.split_first().context("Empty fetch request")?;
-        ensure!(approval <= 1, "Invalid local approval");
+        ensure!(
+            approval & !(ALLOW_LOCAL | ALLOW_HTTP) == 0,
+            "Invalid fetch approval"
+        );
         let url = store::feed_url(std::str::from_utf8(address).context("Invalid request")?)?;
-        network.fetch(&url, approval == 1)
+        let allow_http = approval & ALLOW_HTTP != 0;
+        let result = network.fetch(&url, approval & ALLOW_LOCAL != 0, allow_http);
+        if feed::public_http_candidate(&url) && !allow_http {
+            result.context(
+                "HTTPS-first fetch failed. For HTTP-only feeds, use Allow HTTP for this feed",
+            )
+        } else {
+            result
+        }
     })();
 
     let response = match result {
@@ -233,9 +246,9 @@ impl Client {
         self.usable
     }
 
-    pub fn fetch(&mut self, url: &Url, local_access: bool) -> Result<feed::Feed> {
+    pub fn fetch(&mut self, url: &Url, local_access: bool, allow_http: bool) -> Result<feed::Feed> {
         let mut request = Vec::with_capacity(url.as_str().len() + 1);
-        request.push(u8::from(local_access));
+        request.push((u8::from(local_access) * ALLOW_LOCAL) | (u8::from(allow_http) * ALLOW_HTTP));
         request.extend_from_slice(url.as_str().as_bytes());
         ensure!(
             request.len() <= MAX_FETCH_REQUEST,
@@ -274,6 +287,7 @@ impl Client {
                 for feed in &feeds {
                     ensure!(
                         !feed.local_access
+                            && !feed.allow_http
                             && store::feed_url(feed.url.as_str())? == feed.url
                             && feed::clean_title(&feed.title) == feed.title,
                         "Import worker returned an invalid subscription"

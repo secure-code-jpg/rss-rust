@@ -29,6 +29,8 @@ pub struct Subscription {
     pub url: Url,
     #[serde(default)]
     pub local_access: bool,
+    #[serde(default)]
+    pub allow_http: bool,
 }
 
 pub fn feed_url(value: &str) -> Result<Url> {
@@ -141,6 +143,7 @@ pub fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                             title: clean_title(&title),
                             url,
                             local_access: false,
+                            allow_http: false,
                         });
                     }
                 }
@@ -524,6 +527,7 @@ mod tests {
             title: "Local feed".to_owned(),
             url: feed_url("http://localhost:9000/feed.xml")?,
             local_access: true,
+            allow_http: true,
         };
         export_opml(&path, std::slice::from_ref(&feed))?;
         assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
@@ -531,6 +535,7 @@ mod tests {
             parse_opml(&read_opml_bytes(&path)?)?,
             [Subscription {
                 local_access: false,
+                allow_http: false,
                 ..feed
             }]
         );
