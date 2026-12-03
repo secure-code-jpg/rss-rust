@@ -17,6 +17,7 @@ fn main() -> anyhow::Result<()> {
         .as_deref()
         .and_then(|arg| arg.to_str())
     {
+        Some("--feed-parser") => worker::serve_feed_parser(),
         Some("--fetch-worker") => worker::serve_worker(),
         Some("--opml-worker") => worker::serve_opml_worker(),
         Some("--worker-launcher") => worker::serve_launcher(),

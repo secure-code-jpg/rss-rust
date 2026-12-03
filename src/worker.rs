@@ -11,6 +11,9 @@ use url::Url;
 use crate::{feed, sandbox, store, xml};
 
 const MAX_FEED_REPLY: usize = 2 * 1024 * 1024;
+const MAX_DOWNLOAD: usize = 4 + store::MAX_URL + xml::MAX_BYTES;
+const DOWNLOAD_OK: u8 = 1;
+const DOWNLOAD_ERROR: u8 = 0;
 const MAX_FETCH_REQUEST: usize = store::MAX_URL + 1;
 const MAX_IMPORT_REQUEST: usize = xml::MAX_BYTES + 1;
 const MAX_IMPORT_REPLY: usize = xml::MAX_BYTES;
@@ -106,8 +109,7 @@ pub fn serve_launcher() -> Result<()> {
             Client::start_role("--opml-worker")
                 .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT, MAX_IMPORT_REPLY))
         } else if request.len() <= MAX_FETCH_REQUEST {
-            Client::start_role("--fetch-worker")
-                .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT, MAX_FEED_REPLY))
+            fetch_and_parse(&request)
         } else {
             Err(anyhow::anyhow!("Feed request is too large"))
         };
@@ -120,9 +122,65 @@ pub fn serve_launcher() -> Result<()> {
     Ok(())
 }
 
+fn fetch_and_parse(request: &[u8]) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + WORKER_TIMEOUT;
+    let downloaded = Client::start_role("--fetch-worker")?.request(
+        request,
+        deadline.saturating_duration_since(Instant::now()),
+        MAX_DOWNLOAD,
+    )?;
+    match downloaded.split_first() {
+        Some((&DOWNLOAD_OK, payload)) if payload.len() >= 3 => Client::start_role("--feed-parser")?
+            .request(
+                payload,
+                deadline.saturating_duration_since(Instant::now()),
+                MAX_FEED_REPLY,
+            ),
+        Some((&DOWNLOAD_ERROR, error)) if error.len() <= 384 => {
+            bail!("{}", feed::clean_title(std::str::from_utf8(error)?))
+        }
+        _ => bail!("Download worker returned an invalid response"),
+    }
+}
+
+pub fn serve_feed_parser() -> Result<()> {
+    sandbox::restrict_worker()?;
+    sandbox::restrict_parser_network()?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    write_message(&mut output, READY)?;
+    let Some(frame) = read_message(&mut input, MAX_DOWNLOAD - 1)? else {
+        return Ok(());
+    };
+    let parsed = (|| {
+        let header = frame.get(..3).context("Missing download header")?;
+        ensure!(header[0] <= 1, "Invalid feed encoding");
+        let length = usize::from(u16::from_be_bytes([header[1], header[2]]));
+        ensure!(length <= store::MAX_URL, "Feed URL is too long");
+        let url = store::feed_url(std::str::from_utf8(
+            frame.get(3..3 + length).context("Missing feed URL")?,
+        )?)?;
+        let gzip = header[0] == 1;
+        let mut bytes = frame;
+        let bytes = bytes.split_off(3 + length);
+        ensure!(
+            bytes.len() <= xml::MAX_BYTES,
+            "Feed exceeds the download limit"
+        );
+        feed::Download { url, gzip, bytes }.parse()
+    })();
+    let response = match parsed {
+        Ok(feed) => serde_json::to_vec(&Reply::Feed(feed))?,
+        Err(error) => error_frame(error)?,
+    };
+    ensure!(response.len() <= MAX_FEED_REPLY, "Fetch reply is too large");
+    write_message(&mut output, &response)?;
+    Ok(())
+}
+
 pub fn serve_worker() -> Result<()> {
     let network = feed::Network::load();
-    sandbox::restrict_worker()?;
+    sandbox::restrict_downloader()?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     write_message(&mut output, READY)?;
@@ -138,7 +196,7 @@ pub fn serve_worker() -> Result<()> {
         );
         let url = store::feed_url(std::str::from_utf8(address).context("Invalid request")?)?;
         let allow_http = approval & ALLOW_HTTP != 0;
-        let result = network.fetch(&url, approval & ALLOW_LOCAL != 0, allow_http);
+        let result = network.download(&url, approval & ALLOW_LOCAL != 0, allow_http);
         if feed::public_http_candidate(&url) && !allow_http {
             result.context(
                 "HTTPS-first fetch failed. For HTTP-only feeds, use Allow HTTP for this feed",
@@ -149,10 +207,26 @@ pub fn serve_worker() -> Result<()> {
     })();
 
     let response = match result {
-        Ok(feed) => serde_json::to_vec(&Reply::Feed(feed))?,
-        Err(error) => error_frame(error)?,
+        Ok(downloaded) => {
+            let url = downloaded.url.as_str().as_bytes();
+            let url_length = u16::try_from(url.len())?;
+            let mut response = Vec::with_capacity(4 + url.len() + downloaded.bytes.len());
+            response.extend([DOWNLOAD_OK, u8::from(downloaded.gzip)]);
+            response.extend(url_length.to_be_bytes());
+            response.extend(url);
+            response.extend(downloaded.bytes);
+            response
+        }
+        Err(error) => {
+            let mut response = vec![DOWNLOAD_ERROR];
+            response.extend(feed::clean_title(&format!("{error:#}")).bytes());
+            response
+        }
     };
-    ensure!(response.len() <= MAX_FEED_REPLY, "Fetch reply is too large");
+    ensure!(
+        response.len() <= MAX_DOWNLOAD,
+        "Download reply is too large"
+    );
     write_message(&mut output, &response)?;
     Ok(())
 }
@@ -205,7 +279,7 @@ impl Client {
                 command.env(name, value);
             }
         }
-        if role != "--opml-worker" {
+        if !matches!(role, "--opml-worker" | "--feed-parser") {
             for name in [
                 "SSL_CERT_FILE",
                 "HTTP_PROXY",

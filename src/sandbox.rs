@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::io;
 
 use anyhow::{Context, Result, ensure};
-use landlock::{Ruleset, RulesetAttr, RulesetStatus, Scope};
+use landlock::{
+    AccessNet, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
+};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, apply_filter,
@@ -146,15 +148,19 @@ fn make_nondumpable() -> Result<()> {
 }
 
 pub fn restrict_worker() -> Result<()> {
-    restrict_worker_policy(None)
+    restrict_worker_policy(None, false)
+}
+
+pub fn restrict_downloader() -> Result<()> {
+    restrict_worker_policy(None, true)
 }
 
 pub fn restrict_supervisor(launcher_pid: u32) -> Result<()> {
-    restrict_worker_policy(Some(launcher_pid))?;
+    restrict_worker_policy(Some(launcher_pid), false)?;
     restrict_parser_network()
 }
 
-fn restrict_worker_policy(launcher_pid: Option<u32>) -> Result<()> {
+fn restrict_worker_policy(launcher_pid: Option<u32>, downloader: bool) -> Result<()> {
     make_nondumpable()?;
     let limit = libc::rlimit {
         rlim_cur: 32,
@@ -260,11 +266,17 @@ fn restrict_worker_policy(launcher_pid: Option<u32>) -> Result<()> {
 
     let type_mask = (!(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)) as u32 as u64;
     let mut socket_rules = Vec::new();
-    for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
-        socket_rules.push(SeccompRule::new(vec![
-            condition(0, SeccompCmpOp::Eq, libc::AF_INET)?,
-            condition(1, SeccompCmpOp::MaskedEq(type_mask), kind)?,
-        ])?);
+    for (kind, protocol) in [
+        (libc::SOCK_STREAM, libc::IPPROTO_TCP),
+        (libc::SOCK_DGRAM, libc::IPPROTO_UDP),
+    ] {
+        for protocol in [0, protocol] {
+            socket_rules.push(SeccompRule::new(vec![
+                condition(0, SeccompCmpOp::Eq, libc::AF_INET)?,
+                condition(1, SeccompCmpOp::MaskedEq(type_mask), kind)?,
+                condition(2, SeccompCmpOp::Eq, protocol)?,
+            ])?);
+        }
     }
     rules.insert(libc::SYS_socket, socket_rules);
     rules.insert(
@@ -281,6 +293,15 @@ fn restrict_worker_policy(launcher_pid: Option<u32>) -> Result<()> {
             .collect::<Result<Vec<_>>>()?,
     );
 
+    if downloader {
+        for syscall in [
+            libc::SYS_landlock_create_ruleset,
+            libc::SYS_landlock_add_rule,
+            libc::SYS_landlock_restrict_self,
+        ] {
+            rules.insert(syscall, Vec::new());
+        }
+    }
     if let Some(pid) = launcher_pid {
         rules.insert(libc::SYS_wait4, Vec::new());
         rules.insert(
@@ -295,9 +316,30 @@ fn restrict_worker_policy(launcher_pid: Option<u32>) -> Result<()> {
     install(rules, DENIED, SeccompAction::Allow)
 }
 
+pub fn restrict_download_ports(ports: impl IntoIterator<Item = u16>) {
+    // Older kernels and some container profiles lack these Landlock rights.
+    let Ok(mut rules) = Ruleset::default()
+        .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp | AccessNet::ConnectSendUdp)
+        .and_then(|rules| rules.create())
+    else {
+        return;
+    };
+    for port in ports {
+        let rule = if port == 53 {
+            NetPort::new(port, AccessNet::ConnectTcp | AccessNet::ConnectSendUdp)
+        } else {
+            NetPort::new(port, AccessNet::ConnectTcp)
+        };
+        match rules.add_rule(rule) {
+            Ok(updated) => rules = updated,
+            Err(_) => return,
+        }
+    }
+    let _ = rules.restrict_self();
+}
+
 pub fn restrict_parser_network() -> Result<()> {
-    // The disposable worker has closed its HTTP and DNS sockets. It never needs
-    // to regain networking while decoding untrusted XML and HTML.
+    // Offline roles finish startup and then close off all socket operations.
     let rules = [
         libc::SYS_socket,
         libc::SYS_socketpair,

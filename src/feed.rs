@@ -479,6 +479,22 @@ fn decode_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+pub struct Download {
+    pub url: Url,
+    pub gzip: bool,
+    pub bytes: Vec<u8>,
+}
+
+impl Download {
+    pub fn parse(self) -> Result<Feed> {
+        if self.gzip {
+            parse(&decode_gzip(&self.bytes)?, &self.url)
+        } else {
+            parse(&self.bytes, &self.url)
+        }
+    }
+}
+
 pub struct Network {
     dns: Arc<SystemDns>,
     proxy: Option<ureq::Proxy>,
@@ -500,10 +516,25 @@ impl Network {
         }
     }
 
-    pub fn fetch(&self, original: &Url, local_access: bool, allow_http: bool) -> Result<Feed> {
+    pub fn download(
+        &self,
+        original: &Url,
+        local_access: bool,
+        allow_http: bool,
+    ) -> Result<Download> {
         let deadline = Instant::now() + Duration::from_secs(22);
         let allow_http = allow_http && public_http_candidate(original);
         let mut url = initial_fetch_url(original, allow_http)?;
+        let initial_port = url
+            .port_or_known_default()
+            .context("Feed URL has no port")?;
+        let feed_ports = [80, 443, initial_port];
+        let ports: std::collections::BTreeSet<_> = feed_ports
+            .into_iter()
+            .chain(std::iter::once(53))
+            .chain(self.proxy.as_ref().map(ureq::Proxy::port))
+            .collect();
+        crate::sandbox::restrict_download_ports(ports);
         for hop in 0..=4 {
             ensure!(
                 !matches!(url.host(), Some(Host::Ipv6(_))),
@@ -523,6 +554,10 @@ impl Network {
             let port = url
                 .port_or_known_default()
                 .context("Feed URL has no port")?;
+            ensure!(
+                feed_ports.contains(&port),
+                "Redirect uses a different nonstandard port"
+            );
             let lookup_deadline = deadline.min(Instant::now() + Duration::from_secs(6));
             let addresses: Vec<SocketAddr> = self
                 .dns
@@ -618,13 +653,7 @@ impl Network {
                 .limit(MAX_FEED_BYTES)
                 .read_to_vec()
                 .context("Reading feed response")?;
-            drop(response);
-            drop(agent);
-            crate::sandbox::restrict_parser_network()?;
-            if gzip {
-                return parse(&decode_gzip(&bytes)?, &url);
-            }
-            return parse(&bytes, &url);
+            return Ok(Download { url, gzip, bytes });
         }
         unreachable!("the redirect limit is enforced in the loop")
     }
