@@ -370,6 +370,17 @@ fn restrict_worker_policy(launcher_pid: Option<u32>, downloader: bool) -> Result
     make_nondumpable()?;
     cap_resource(libc::RLIMIT_NOFILE, 32).context("limiting worker file descriptors")?;
 
+    install(
+        worker_rules(launcher_pid, downloader)?,
+        DENIED,
+        SeccompAction::Allow,
+    )
+}
+
+fn worker_rules(
+    launcher_pid: Option<u32>,
+    downloader: bool,
+) -> Result<BTreeMap<i64, Vec<SeccompRule>>> {
     // The single-threaded worker needs memory, pipes, a clock, DNS and TCP.
     // Everything else, including process creation and Unix sockets, defaults to EPERM.
     let mut rules: BTreeMap<_, _> = [
@@ -512,6 +523,112 @@ fn restrict_worker_policy(launcher_pid: Option<u32>, downloader: bool) -> Result
         );
     }
 
+    Ok(rules)
+}
+
+pub fn restrict_launcher() -> Result<()> {
+    make_nondumpable()?;
+    cap_resource(libc::RLIMIT_NOFILE, 64).context("limiting launcher file descriptors")?;
+
+    // This filter is inherited across exec. Worker startup needs the dynamic
+    // loader and read-only configuration, and the downloader needs IPv4.
+    let mut rules = worker_rules(None, true)?;
+    for syscall in [
+        libc::SYS_execve,
+        libc::SYS_getppid,
+        libc::SYS_sched_getaffinity,
+        libc::SYS_sched_setaffinity,
+        libc::SYS_set_tid_address,
+        libc::SYS_set_robust_list,
+        libc::SYS_rseq,
+        libc::SYS_pread64,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        libc::SYS_readlinkat,
+        libc::SYS_lseek,
+        libc::SYS_pipe2,
+        libc::SYS_dup3,
+        libc::SYS_close_range,
+        libc::SYS_wait4,
+        libc::SYS_waitid,
+    ] {
+        rules.insert(syscall, Vec::new());
+    }
+    #[cfg(target_arch = "x86_64")]
+    for syscall in [
+        libc::SYS_access,
+        libc::SYS_readlink,
+        libc::SYS_arch_prctl,
+        libc::SYS_dup2,
+    ] {
+        rules.insert(syscall, Vec::new());
+    }
+    let write_flags =
+        (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | (libc::O_TMPFILE & !libc::O_DIRECTORY))
+            as u64;
+    let read_only = |arg| -> Result<_> {
+        Ok(vec![SeccompRule::new(vec![condition(
+            arg,
+            SeccompCmpOp::MaskedEq(write_flags),
+            libc::O_RDONLY,
+        )?])?])
+    };
+    rules.insert(libc::SYS_openat, read_only(2)?);
+    #[cfg(target_arch = "x86_64")]
+    rules.insert(libc::SYS_open, read_only(1)?);
+
+    // exec must be able to map libraries. Worker policies constrain later mappings.
+    for syscall in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
+        rules.insert(syscall, Vec::new());
+    }
+    rules.insert(
+        libc::SYS_socketpair,
+        vec![SeccompRule::new(vec![condition(
+            0,
+            SeccompCmpOp::Eq,
+            libc::AF_UNIX,
+        )?])?],
+    );
+    rules.insert(
+        libc::SYS_prlimit64,
+        vec![SeccompRule::new(vec![condition(0, SeccompCmpOp::Eq, 0)?])?],
+    );
+    rules.entry(libc::SYS_prctl).or_default().extend([
+        SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Eq, libc::PR_SET_PDEATHSIG)?,
+            condition(1, SeccompCmpOp::Eq, libc::SIGKILL)?,
+        ])?,
+        SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Eq, libc::PR_SET_DUMPABLE)?,
+            condition(1, SeccompCmpOp::Eq, 0)?,
+        ])?,
+    ]);
+    rules.insert(
+        libc::SYS_kill,
+        vec![SeccompRule::new(vec![
+            condition(0, SeccompCmpOp::Gt, 0)?,
+            condition(0, SeccompCmpOp::Le, i32::MAX)?,
+            condition(1, SeccompCmpOp::Eq, libc::SIGKILL)?,
+        ])?],
+    );
+    // Rust Command uses a standard SIGCHLD fork for a pre-exec callback.
+    let fork_flags = libc::CLONE_CHILD_CLEARTID | libc::CLONE_CHILD_SETTID;
+    rules.insert(
+        libc::SYS_clone,
+        vec![SeccompRule::new(vec![condition(
+            0,
+            SeccompCmpOp::MaskedEq(!fork_flags as u32 as u64),
+            libc::SIGCHLD,
+        )?])?],
+    );
+    rules.insert(libc::SYS_clone3, Vec::new());
+    install(
+        BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+    )?;
     install(rules, DENIED, SeccompAction::Allow)
 }
 
@@ -631,7 +748,38 @@ pub fn check_supervisor() -> Result<()> {
     Ok(())
 }
 
+pub fn check_launcher() -> Result<()> {
+    restrict_launcher()?;
+    ensure!(
+        !socket_allowed(libc::AF_INET6),
+        "launcher can create IPv6 sockets"
+    );
+    ensure!(
+        !socket_allowed(libc::AF_UNIX),
+        "launcher can create desktop sockets"
+    );
+    ensure!(
+        std::fs::File::open("/proc/self/status").is_ok(),
+        "launcher cannot monitor workers"
+    );
+    ensure!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .is_err(),
+        "launcher can open files for writing"
+    );
+    Ok(())
+}
+
 pub fn check() -> Result<()> {
+    ensure!(
+        std::process::Command::new(std::env::current_exe()?)
+            .arg("--check-launcher")
+            .status()?
+            .success(),
+        "launcher isolation failed its self-check"
+    );
     ensure!(
         std::process::Command::new(std::env::current_exe()?)
             .arg("--check-supervisor")
@@ -659,7 +807,7 @@ pub fn check() -> Result<()> {
         !socket_allowed(libc::AF_INET6),
         "GUI can create IPv6 sockets"
     );
-    println!("GUI, supervisor, fetch worker and parser isolation checks passed");
+    println!("GUI, supervisor, launcher, fetch worker and parser isolation checks passed");
     println!("Abstract host sockets scoped by Landlock: {abstract_sockets_scoped}");
     Ok(())
 }

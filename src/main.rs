@@ -21,6 +21,7 @@ fn main() -> anyhow::Result<()> {
         Some("--fetch-worker") => worker::serve_worker(),
         Some("--opml-worker") => worker::serve_opml_worker(),
         Some("--worker-launcher") => worker::serve_launcher(),
+        Some("--check-launcher") => sandbox::check_launcher(),
         Some("--check-supervisor") => sandbox::check_supervisor(),
         Some("--fetch-supervisor") => worker::serve_supervisor(),
         Some("--check-sandbox") => sandbox::check(),

@@ -101,6 +101,7 @@ pub fn serve_supervisor() -> Result<()> {
 }
 
 pub fn serve_launcher() -> Result<()> {
+    sandbox::restrict_launcher()?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     write_message(&mut output, READY)?;
@@ -276,7 +277,13 @@ impl Client {
             .arg(role)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(
+                if matches!(role, "--fetch-worker" | "--feed-parser" | "--opml-worker") {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                },
+            )
             .env_clear();
         for name in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
             if let Some(value) = std::env::var_os(name) {
