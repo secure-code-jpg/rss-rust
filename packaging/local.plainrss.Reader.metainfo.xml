@@ -16,6 +16,9 @@
   </description>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.8" date="2026-12-03">
+      <description><p>Reduced memory use when fetching feeds and skipped full cache scans for article updates that fit the existing cache file.</p></description>
+    </release>
     <release version="0.1.7" date="2026-12-03">
       <description><p>Added per-feed fetch results and retry, restricted the worker launcher, and added automatic checks for finished Flatpak bundles.</p></description>
     </release>

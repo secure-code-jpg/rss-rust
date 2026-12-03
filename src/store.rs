@@ -332,6 +332,19 @@ impl Store {
         Self::read_cache(&self.article_path(url))
     }
 
+    pub fn save_cache(&self, url: &Url, feed: &CachedFeed) -> Result<()> {
+        let path = self.article_path(url);
+        let data = cache_bytes(feed)?;
+        // A replacement of the same size or smaller cannot grow the cache.
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() >= data.len() as u64)
+        {
+            self.replace(&path, |file| Ok(file.write_all(&data)?))
+        } else {
+            self.cache_writer()?.save_cache_data(path, &data)
+        }
+    }
+
     fn read_cache(path: &Path) -> Result<CachedFeed> {
         let file = match File::options()
             .read(true)
@@ -419,6 +432,16 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
+fn cache_bytes(feed: &CachedFeed) -> Result<Vec<u8>> {
+    feed.validate()?;
+    let data = serde_json::to_vec(feed)?;
+    ensure!(
+        data.len() as u64 <= MAX_ARTICLE_FILE,
+        "Feed exceeds the article cache limit"
+    );
+    Ok(data)
+}
+
 pub struct CacheWriter<'a> {
     store: &'a Store,
     files: VecDeque<(PathBuf, u64)>,
@@ -429,18 +452,11 @@ impl CacheWriter<'_> {
     pub fn save_feed(&mut self, url: &Url, feed: Feed) -> Result<()> {
         let mut cached = self.store.load_cache(url)?;
         cached.refresh(feed);
-        self.save_cached(url, &cached)
+        self.save_cache_data(self.store.article_path(url), &cache_bytes(&cached)?)
     }
 
-    pub fn save_cached(&mut self, url: &Url, feed: &CachedFeed) -> Result<()> {
-        feed.validate()?;
-        let path = self.store.article_path(url);
-        let data = serde_json::to_vec(feed)?;
+    fn save_cache_data(&mut self, path: PathBuf, data: &[u8]) -> Result<()> {
         let size = data.len() as u64;
-        ensure!(
-            size <= MAX_ARTICLE_FILE,
-            "Feed exceeds the article cache limit"
-        );
         let previous = self
             .files
             .iter()
@@ -476,7 +492,7 @@ impl CacheWriter<'_> {
         }
 
         self.store
-            .replace(&path, |file| Ok(file.write_all(&data)?))?;
+            .replace(&path, |file| Ok(file.write_all(data)?))?;
         if let Some(index) = self.files.iter().position(|(file, _)| file == &path) {
             self.files.remove(index);
         }
@@ -614,23 +630,33 @@ mod tests {
             title: "Example".to_owned(),
             articles: vec![article.clone()],
         };
-        let mut writer = store.cache_writer()?;
-        writer.save_feed(&url, incoming())?;
+        store.cache_writer()?.save_feed(&url, incoming())?;
         let mut cache = store.load_cache(&url)?;
         assert!(matches!(cache.status(0), crate::articles::Status::New));
-        cache.mark_read(0, true);
-        writer.save_cached(&url, &cache)?;
-        writer.save_feed(&url, incoming())?;
+        assert!(
+            cache
+                .mark_read(0, true, |_| anyhow::bail!("Saving failed"))
+                .is_err()
+        );
+        assert!(matches!(cache.status(0), crate::articles::Status::New));
+        cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
+        cache.mark_read(0, false, |cache| store.save_cache(&url, cache))?;
+        assert!(matches!(
+            store.load_cache(&url)?.status(0),
+            crate::articles::Status::Unread
+        ));
+        cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
+        store.cache_writer()?.save_feed(&url, incoming())?;
         let mut cache = store.load_cache(&url)?;
         assert!(matches!(cache.status(0), crate::articles::Status::Read));
         let deleted = cache.delete(&std::collections::BTreeSet::from([0]))?;
-        writer.save_cached(&url, &cache)?;
+        store.save_cache(&url, &cache)?;
         assert!(!fs::read_to_string(store.article_path(&url))?.contains("Remove this"));
-        writer.save_feed(&url, incoming())?;
+        store.cache_writer()?.save_feed(&url, incoming())?;
         let mut cache = store.load_cache(&url)?;
         assert!(cache.articles.is_empty());
         cache.restore(&deleted);
-        writer.save_cached(&url, &cache)?;
+        store.save_cache(&url, &cache)?;
         let restored = store.load_cache(&url)?;
         assert!(matches!(restored.status(0), crate::articles::Status::Read));
         assert_eq!(restored.articles[0].text, article.text);

@@ -58,10 +58,21 @@ fn read_message(mut source: impl Read, maximum: usize) -> io::Result<Option<Vec<
     Ok(Some(data))
 }
 
-fn write_message(mut output: impl Write, bytes: &[u8]) -> io::Result<()> {
-    let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+fn write_message(output: impl Write, bytes: &[u8]) -> io::Result<()> {
+    write_message_parts(output, &[bytes])
+}
+
+fn write_message_parts(mut output: impl Write, parts: &[&[u8]]) -> io::Result<()> {
+    let length = parts
+        .iter()
+        .try_fold(0u32, |length, part| {
+            length.checked_add(u32::try_from(part.len()).ok()?)
+        })
+        .ok_or_else(|| io::Error::other("Fetch message is too large"))?;
     output.write_all(&length.to_be_bytes())?;
-    output.write_all(bytes)?;
+    for part in parts {
+        output.write_all(part)?;
+    }
     output.flush()
 }
 
@@ -161,18 +172,17 @@ pub fn serve_feed_parser() -> Result<()> {
         ensure!(header[0] <= 1, "Invalid feed encoding");
         let length = usize::from(u16::from_be_bytes([header[1], header[2]]));
         ensure!(length <= store::MAX_URL, "Feed URL is too long");
-        let url = store::feed_url(std::str::from_utf8(
-            frame.get(3..3 + length).context("Missing feed URL")?,
-        )?)?;
-        let gzip = header[0] == 1;
-        let mut bytes = frame;
-        let bytes = bytes.split_off(3 + length);
+        let (url, bytes) = frame[3..]
+            .split_at_checked(length)
+            .context("Missing feed URL")?;
+        let url = store::feed_url(std::str::from_utf8(url)?)?;
         ensure!(
             bytes.len() <= xml::MAX_BYTES,
             "Feed exceeds the download limit"
         );
-        feed::Download { url, gzip, bytes }.parse()
+        feed::parse_download(bytes, &url, header[0] == 1)
     })();
+    drop(frame);
     let response = match parsed {
         Ok(feed) => serde_json::to_vec(&Reply::Feed(feed))?,
         Err(error) => error_frame(error)?,
@@ -210,28 +220,22 @@ pub fn serve_worker() -> Result<()> {
         }
     })();
 
-    let response = match result {
+    match result {
         Ok(downloaded) => {
             let url = downloaded.url.as_str().as_bytes();
-            let url_length = u16::try_from(url.len())?;
-            let mut response = Vec::with_capacity(4 + url.len() + downloaded.bytes.len());
-            response.extend([DOWNLOAD_OK, u8::from(downloaded.gzip)]);
-            response.extend(url_length.to_be_bytes());
-            response.extend(url);
-            response.extend(downloaded.bytes);
-            response
+            ensure!(
+                url.len() <= store::MAX_URL && downloaded.bytes.len() <= xml::MAX_BYTES,
+                "Download reply is too large"
+            );
+            let [high, low] = u16::try_from(url.len())?.to_be_bytes();
+            let header = [DOWNLOAD_OK, u8::from(downloaded.gzip), high, low];
+            write_message_parts(&mut output, &[&header, url, &downloaded.bytes])?;
         }
         Err(error) => {
-            let mut response = vec![DOWNLOAD_ERROR];
-            response.extend(feed::clean_title(&format!("{error:#}")).bytes());
-            response
+            let message = feed::clean_title(&format!("{error:#}"));
+            write_message_parts(&mut output, &[&[DOWNLOAD_ERROR], message.as_bytes()])?;
         }
-    };
-    ensure!(
-        response.len() <= MAX_DOWNLOAD,
-        "Download reply is too large"
-    );
-    write_message(&mut output, &response)?;
+    }
     Ok(())
 }
 

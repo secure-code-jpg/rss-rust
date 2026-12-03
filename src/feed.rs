@@ -485,13 +485,11 @@ pub struct Download {
     pub bytes: Vec<u8>,
 }
 
-impl Download {
-    pub fn parse(self) -> Result<Feed> {
-        if self.gzip {
-            parse(&decode_gzip(&self.bytes)?, &self.url)
-        } else {
-            parse(&self.bytes, &self.url)
-        }
+pub fn parse_download(bytes: &[u8], url: &Url, gzip: bool) -> Result<Feed> {
+    if gzip {
+        parse(&decode_gzip(bytes)?, url)
+    } else {
+        parse(bytes, url)
     }
 }
 

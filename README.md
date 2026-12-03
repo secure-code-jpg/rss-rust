@@ -15,7 +15,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.7-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-0.1.8-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
@@ -32,7 +32,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
 2. Clone the release you want to build and set up the Flatpak build runtime.
 
    ```sh
-   git clone --branch v0.1.7 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
+   git clone --branch v0.1.8 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
    cd plain-rss
    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
    flatpak install --user flathub \
@@ -41,7 +41,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
      org.freedesktop.Sdk.Extension.rust-stable//26.08
    ```
 
-   You can also unpack `plain-rss-0.1.7-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
+   You can also unpack `plain-rss-0.1.8-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
 
 3. Build the bundle, then install and launch it in a Plasma Wayland session.
 

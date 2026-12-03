@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::feed::{Article, Feed, MAX_ARTICLES, valid_id, validate_articles};
@@ -113,13 +113,25 @@ impl CachedFeed {
         }
     }
 
-    pub fn mark_read(&mut self, index: usize, read: bool) {
+    pub fn mark_read(
+        &mut self,
+        index: usize,
+        read: bool,
+        save: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
+        let id = self.articles[index].id.clone();
         let state = self
             .history
-            .entry(self.articles[index].id.clone())
-            .or_default();
+            .get_mut(&id)
+            .context("Missing article reading history")?;
+        let previous = *state;
         state.read = read;
         state.new = false;
+        let result = save(self);
+        if result.is_err() {
+            self.history.insert(id, previous);
+        }
+        result
     }
 
     pub fn delete(&mut self, indices: &BTreeSet<usize>) -> Result<Vec<DeletedArticle>> {

@@ -191,7 +191,8 @@ impl Reader {
         let cache = self.store.load_cache(&subscription.url)?;
         self.store.remove_cache(&subscription.url)?;
         if let Err(error) = self.apply_subscriptions(feeds) {
-            self.save_cache(&subscription.url, &cache)
+            self.store
+                .save_cache(&subscription.url, &cache)
                 .context("Restoring articles after the feed removal failed")?;
             return Err(error);
         }
@@ -212,10 +213,6 @@ impl Reader {
         Ok(())
     }
 
-    fn save_cache(&self, url: &Url, cache: &CachedFeed) -> Result<()> {
-        self.store.cache_writer()?.save_cached(url, cache)
-    }
-
     fn remember(&mut self, deletion: Deletion) {
         if self.undo.len() == MAX_UNDO {
             self.undo.pop_front();
@@ -228,7 +225,7 @@ impl Reader {
         let url = self.subscriptions[index].url.clone();
         let mut cache = self.cache.clone();
         let deleted = cache.delete(indices)?;
-        self.save_cache(&url, &cache)?;
+        self.store.save_cache(&url, &cache)?;
         self.remember(Deletion::Articles { url, deleted });
         self.cache = cache;
         self.selected_article = None;
@@ -265,7 +262,7 @@ impl Reader {
                     .context("Resubscribe to this feed to restore its articles")?;
                 let mut cache = self.store.load_cache(url)?;
                 cache.restore(deleted);
-                self.save_cache(url, &cache)?;
+                self.store.save_cache(url, &cache)?;
                 self.select_feed(index);
                 self.status = Some("Article deletion undone".to_owned());
             }
@@ -279,7 +276,7 @@ impl Reader {
                 {
                     let current = self.store.load_cache(url)?;
                     if !current.has_history() && current.articles.is_empty() {
-                        self.save_cache(url, cache)?;
+                        self.store.save_cache(url, cache)?;
                     }
                     self.select_feed(existing);
                 } else {
@@ -290,7 +287,7 @@ impl Reader {
                     let mut feeds = self.subscriptions.clone();
                     let index = (*index).min(feeds.len());
                     feeds.insert(index, subscription.clone());
-                    self.save_cache(url, cache)?;
+                    self.store.save_cache(url, cache)?;
                     if let Err(error) = self.apply_subscriptions(feeds) {
                         self.store
                             .remove_cache(url)
@@ -308,11 +305,8 @@ impl Reader {
     fn mark_read(&mut self, article: usize, read: bool) -> Result<()> {
         let index = self.selected_feed.context("Select a feed first")?;
         let url = &self.subscriptions[index].url;
-        let mut cache = self.cache.clone();
-        cache.mark_read(article, read);
-        self.save_cache(url, &cache)?;
-        self.cache = cache;
-        Ok(())
+        self.cache
+            .mark_read(article, read, |cache| self.store.save_cache(url, cache))
     }
 
     fn merge(&mut self, incoming: Vec<Subscription>) -> Result<usize> {
