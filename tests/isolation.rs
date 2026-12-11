@@ -180,6 +180,10 @@ fn isolated_youtube_parser_returns_only_validated_video_metadata() -> Result<()>
             <media:description>Do not store this</media:description>
           </media:group>
         </entry>
+        <entry><id>yt:video:ZbCdEf_12-3</id><title>Short</title>
+          <updated>2026-01-02T00:00:00Z</updated>
+          <link rel="alternate" href="https://www.youtube.com/shorts/ZbCdEf_12-3"/>
+        </entry>
     </feed>"#;
     let length = u32::try_from(3 + url.len() + xml.len())?;
     input.write_all(&length.to_be_bytes())?;

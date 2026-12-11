@@ -336,6 +336,23 @@ fn youtube_host(url: &Url) -> bool {
     matches!(url.host_str(), Some("www.youtube.com" | "youtube.com"))
 }
 
+// The feed identifies Shorts with a /shorts/ link. Use the link only as
+// metadata: never follow it, and require the validated entry's own video ID.
+fn youtube_shorts_link(href: &str, video_id: &str) -> bool {
+    let Ok(url) = Url::parse(href) else {
+        return false;
+    };
+    youtube_host(&url)
+        && matches!(url.scheme(), "http" | "https")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .path()
+            .strip_prefix("/shorts/")
+            .is_some_and(|path| path.strip_suffix('/').unwrap_or(path) == video_id)
+}
+
 /// Recognize channel URLs and feed URLs, including legacy saved HTTP URLs.
 /// Fetching always normalizes these to the public HTTPS feed endpoint.
 pub fn youtube_channel_id(url: &Url) -> Option<&str> {
@@ -403,6 +420,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
     let title = parsed.title.as_ref().map(feed_title).unwrap_or_default();
     let youtube = channel.is_some();
     let had_entries = !parsed.entries.is_empty();
+    let mut valid_youtube_entry = false;
     let articles: Vec<_> = parsed
         .entries
         .into_iter()
@@ -411,12 +429,18 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
             let video_id = if youtube {
                 // The Atom entry ID is stable across title and metadata edits.
                 // Discard malformed entries instead of trusting arbitrary links.
-                Some(
-                    entry.id
-                        .strip_prefix("yt:video:")
-                        .filter(|id| valid_video_id(id))?
-                        .to_owned(),
-                )
+                let id = entry
+                    .id
+                    .strip_prefix("yt:video:")
+                    .filter(|id| valid_video_id(id))?;
+                valid_youtube_entry = true;
+                if entry.links.iter().any(|link| {
+                    link.rel.as_deref().is_none_or(|rel| rel == "alternate")
+                        && youtube_shorts_link(&link.href, id)
+                }) {
+                    return None;
+                }
+                Some(id.to_owned())
             } else {
                 None
             };
@@ -481,7 +505,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
         })
         .collect();
     ensure!(
-        !youtube || !had_entries || !articles.is_empty(),
+        !youtube || !had_entries || valid_youtube_entry,
         "YouTube feed contains no valid video IDs"
     );
     let feed = Feed { title, articles };
@@ -941,6 +965,60 @@ mod tests {
         assert_eq!(youtube_channel_id(&legacy), youtube_channel_id(&expected));
         assert!(!public_http_candidate(&legacy));
         assert_eq!(initial_fetch_url(&legacy, true)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn youtube_shorts_links_require_the_matching_id_and_host() {
+        let id = "AbCdEf_12-3";
+        for href in [
+            "https://www.youtube.com/shorts/AbCdEf_12-3",
+            "https://youtube.com/shorts/AbCdEf_12-3/?feature=share",
+        ] {
+            assert!(youtube_shorts_link(href, id), "{href}");
+        }
+        for href in [
+            "https://www.youtube.com/watch?v=AbCdEf_12-3",
+            "https://www.youtube.com/shorts/ZbCdEf_12-3",
+            "https://youtube.com.example.org/shorts/AbCdEf_12-3",
+            "https://youtube.com:8443/shorts/AbCdEf_12-3",
+            "https://user@youtube.com/shorts/AbCdEf_12-3",
+            "https://youtube.com/shorts/AbCdEf_12-3/extra",
+            "not a URL",
+        ] {
+            assert!(!youtube_shorts_link(href, id), "{href}");
+        }
+    }
+
+    #[test]
+    fn youtube_feed_filters_shorts_without_rejecting_empty_results() -> Result<()> {
+        let url = Url::parse(
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
+        )?;
+        let shorts = r#"<entry><id>yt:video:AbCdEf_12-3</id><title>Short</title>
+            <updated>2026-01-02T00:00:00Z</updated>
+            <link rel="alternate" href="https://www.youtube.com/shorts/AbCdEf_12-3"/>
+          </entry>"#;
+        let regular = r#"<entry><id>yt:video:ZbCdEf_12-3</id><title>Regular #shorts</title>
+            <updated>2026-01-02T00:00:00Z</updated>
+            <link rel="alternate" href="https://www.youtube.com/watch?v=ZbCdEf_12-3"/>
+          </entry>"#;
+        let xml = |entries: &str| {
+            format!(
+                r#"<feed xmlns="http://www.w3.org/2005/Atom">
+                <id>yt:channel:abcdefghijklmnopqrstuv</id><title>Channel</title>
+                <updated>2026-01-02T00:00:00Z</updated>{entries}</feed>"#
+            )
+        };
+        let feed = parse(xml(&format!("{shorts}{regular}")).as_bytes(), &url)?;
+        assert_eq!(feed.articles.len(), 1);
+        assert_eq!(feed.articles[0].video_id.as_deref(), Some("ZbCdEf_12-3"));
+        assert!(parse(xml(shorts).as_bytes(), &url)?.articles.is_empty());
+        let invalid = shorts.replace("yt:video:AbCdEf_12-3", "yt:video:invalid");
+        assert!(parse(xml(&invalid).as_bytes(), &url).is_err());
+        // Ordinary RSS/Atom subscriptions are not filtered by YouTube rules.
+        let ordinary = Url::parse("https://example.org/feed")?;
+        assert_eq!(parse(xml(shorts).as_bytes(), &ordinary)?.articles.len(), 1);
         Ok(())
     }
 
