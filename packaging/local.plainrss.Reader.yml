@@ -2,22 +2,24 @@ id: local.plainrss.Reader
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
 command: plain-rss
 finish-args:
   - --no-inherit-permissions
   - --share=network
   - --socket=wayland
 build-options:
-  append-path: /usr/lib/sdk/rust-stable/bin
   env:
     CARGO_HOME: /run/build/plain-rss/.cargo
 modules:
   - name: plain-rss
     buildsystem: simple
     build-commands:
-      - cargo build --release --frozen
+      - test "$FLATPAK_ARCH" = x86_64
+      - toolchain/rustc/install.sh --prefix="$PWD/.rust" --disable-ldconfig
+      - toolchain/cargo/install.sh --prefix="$PWD/.rust" --disable-ldconfig
+      - toolchain/rust-std/install.sh --prefix="$PWD/.rust" --disable-ldconfig
+      - test "$(.rust/bin/rustc --version | cut -d ' ' -f 2)" = 1.100.1
+      - PATH="$PWD/.rust/bin:$PATH" cargo build --release --frozen
       - install -Dm755 target/release/plain-rss /app/bin/plain-rss
       - install -Dm644 packaging/local.plainrss.Reader.desktop /app/share/applications/local.plainrss.Reader.desktop
       - install -Dm644 packaging/local.plainrss.Reader.metainfo.xml /app/share/metainfo/local.plainrss.Reader.metainfo.xml
@@ -27,3 +29,18 @@ modules:
     sources:
       - type: dir
         path: source
+      - type: archive
+        url: https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e
+        dest: toolchain/rustc
+        only-arches: [x86_64]
+      - type: archive
+        url: https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638
+        dest: toolchain/cargo
+        only-arches: [x86_64]
+      - type: archive
+        url: https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: 27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1
+        dest: toolchain/rust-std
+        only-arches: [x86_64]

@@ -1,0 +1,42 @@
+name: Build latest Flatpak
+
+on:
+  push:
+    branches: [build/latest-flatpak]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream appstream-compose dbus python3 git
+          rustup toolchain install 1.100.1 --profile minimal
+      - name: Install Freedesktop build runtime
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+      - name: Build and verify bundle
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: ./packaging/build-flatpak.sh plain-rss-latest-x86_64.flatpak
+      - name: Record checksum
+        run: sha256sum plain-rss-latest-x86_64.flatpak > SHA256SUMS
+      - name: Upload verified bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: plain-rss-latest-x86_64
+          path: |
+            plain-rss-latest-x86_64.flatpak
+            SHA256SUMS
+          if-no-files-found: error
