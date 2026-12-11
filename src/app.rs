@@ -91,6 +91,7 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
         ctx,
         proxy,
         store,
+        subscription_rows: subscription_rows(&subscriptions),
         subscriptions,
         cache: CachedFeed::default(),
         selected_feed: None,
@@ -123,6 +124,7 @@ struct Reader {
     proxy: EventLoopProxy<Notification>,
     store: Store,
     subscriptions: Vec<Subscription>,
+    subscription_rows: Vec<SubscriptionRow>,
     cache: CachedFeed,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
@@ -135,6 +137,24 @@ struct Reader {
     show_fetch_problems: bool,
     status: Option<String>,
     client: Option<Client>,
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionRow {
+    Heading(&'static str),
+    Feed(usize),
+}
+
+fn subscription_rows(feeds: &[Subscription]) -> Vec<SubscriptionRow> {
+    let mut rows = Vec::with_capacity(feeds.len() + 2);
+    for (youtube, heading) in [(false, "Feeds"), (true, "YouTube")] {
+        rows.push(SubscriptionRow::Heading(heading));
+        rows.extend(feeds.iter().enumerate().filter_map(|(index, feed)| {
+            (crate::feed::youtube_channel_id(&feed.url).is_some() == youtube)
+                .then_some(SubscriptionRow::Feed(index))
+        }));
+    }
+    rows
 }
 
 impl Reader {
@@ -156,14 +176,21 @@ impl Reader {
         let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
         self.fetch_problems
             .retain(|url, _| subscribed.contains(url));
+        self.subscription_rows = subscription_rows(&feeds);
         self.subscriptions = feeds;
         Ok(())
     }
 
     fn add(&mut self) -> Result<()> {
-        let url = crate::feed::profile_feed_url(store::feed_url(&self.new_url)?)?;
+        let url = crate::feed::new_subscription_url(store::feed_url(&self.new_url)?)?;
+        let channel = crate::feed::youtube_channel_id(&url);
         ensure!(
-            !self.subscriptions.iter().any(|feed| feed.url == url),
+            !self.subscriptions.iter().any(|feed| {
+                feed.url == url
+                    || channel.is_some_and(|id| {
+                        crate::feed::youtube_channel_id(&feed.url) == Some(id)
+                    })
+            }),
             "Already subscribed to this feed"
         );
         ensure!(
@@ -312,8 +339,10 @@ impl Reader {
     fn merge(&mut self, incoming: Vec<Subscription>) -> Result<usize> {
         let mut feeds = self.subscriptions.clone();
         let before = feeds.len();
-        let mut seen: std::collections::HashSet<_> =
-            feeds.iter().map(|feed| feed.url.clone()).collect();
+        let mut seen = feeds
+            .iter()
+            .map(|feed| crate::feed::profile_feed_url(feed.url.clone()))
+            .collect::<Result<HashSet<_>>>()?;
         feeds.extend(
             incoming
                 .into_iter()
@@ -726,38 +755,20 @@ impl Reader {
                 }
                 ui.separator();
                 let mut selection = None;
-                // Keep actual subscription indices so selection and fetching
-                // still use the same storage and worker paths.
-                let mut entries = Vec::with_capacity(self.subscriptions.len() + 2);
-                entries.push(None);
-                entries.extend(self.subscriptions.iter().enumerate().filter_map(
-                    |(index, feed)| {
-                        crate::feed::youtube_channel_id(&feed.url)
-                            .is_none()
-                            .then_some(Some(index))
-                    },
-                ));
-                let youtube_heading = entries.len();
-                entries.push(None);
-                entries.extend(self.subscriptions.iter().enumerate().filter_map(
-                    |(index, feed)| {
-                        crate::feed::youtube_channel_id(&feed.url)
-                            .is_some()
-                            .then_some(Some(index))
-                    },
-                ));
                 ScrollArea::vertical()
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, entries.len(), |ui, rows| {
+                    .show_rows(ui, 24.0, self.subscription_rows.len(), |ui, rows| {
                         for position in rows {
-                            let Some(index) = entries[position] else {
-                                ui.strong(if position == youtube_heading {
-                                    "YouTube"
-                                } else {
-                                    "Feeds"
-                                });
-                                continue;
+                            let index = match self.subscription_rows[position] {
+                                SubscriptionRow::Heading(heading) => {
+                                    ui.add_sized(
+                                        [ui.available_width(), 24.0],
+                                        Label::new(RichText::new(heading).strong()),
+                                    );
+                                    continue;
+                                }
+                                SubscriptionRow::Feed(index) => index,
                             };
                             let feed = &self.subscriptions[index];
                             let title = if feed.title.is_empty() {
