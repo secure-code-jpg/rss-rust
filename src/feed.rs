@@ -35,6 +35,8 @@ pub struct Article {
     pub title: String,
     pub date: Option<String>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -58,6 +60,12 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 impl Article {
+    /// Build a link only from a validated YouTube ID, never a feed-supplied URL.
+    pub fn video_url(&self) -> Option<String> {
+        let id = self.video_id.as_deref().filter(|id| valid_video_id(id))?;
+        Some(format!("https://www.youtube.com/watch?v={id}"))
+    }
+
     pub fn fingerprint(&self) -> String {
         article_hash(&[
             "content",
@@ -92,6 +100,7 @@ pub fn validate_articles(title: &str, articles: &[Article]) -> Result<()> {
             (article.id.is_empty() || valid_id(&article.id))
                 && article.title.len() <= MAX_TITLE
                 && plain(&article.title)
+                && article.video_id.as_deref().is_none_or(valid_video_id)
                 && article.text.len() <= MAX_TEXT
                 && plain(&article.text)
                 && article
@@ -308,6 +317,77 @@ fn validate_xml(body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn valid_youtube_id(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_video_id(value: &str) -> bool {
+    valid_youtube_id(value, 11)
+}
+
+fn valid_channel_id(value: &str) -> bool {
+    value.starts_with("UC") && valid_youtube_id(value, 24)
+}
+
+fn youtube_host(url: &Url) -> bool {
+    matches!(url.host_str(), Some("www.youtube.com" | "youtube.com"))
+}
+
+/// Recognize only the public, HTTPS channel feed endpoint.
+pub fn youtube_channel_id(url: &Url) -> Option<&str> {
+    if !youtube_host(url)
+        || url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/feeds/videos.xml"
+    {
+        return None;
+    }
+    url.query()?
+        .strip_prefix("channel_id=")
+        .filter(|id| valid_channel_id(id))
+}
+
+fn youtube_subscription_url(url: &Url) -> Result<Option<Url>> {
+    if !youtube_host(url) {
+        return Ok(None);
+    }
+    if url.path().starts_with("/@") {
+        bail!("Use a YouTube channel ID URL or its Atom feed, not a handle");
+    }
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let channel = if let Some(id) = path.strip_prefix("/channel/") {
+        ensure!(url.query().is_none(), "Use a YouTube channel URL without a query");
+        id
+    } else if url.path() == "/feeds/videos.xml" {
+        // Leave existing playlist feeds to the general Atom reader.
+        if url.query().is_some_and(|query| query.starts_with("playlist_id=")) {
+            return Ok(None);
+        }
+        url.query()
+            .and_then(|query| query.strip_prefix("channel_id="))
+            .context("YouTube channel feed requires a channel ID")?
+    } else {
+        return Ok(None);
+    };
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && valid_channel_id(channel),
+        "Invalid YouTube channel ID or URL"
+    );
+    Ok(Some(Url::parse(&format!(
+        "https://www.youtube.com/feeds/videos.xml?channel_id={channel}"
+    ))?))
+}
+
 fn parse(body: &[u8], url: &Url) -> Result<Feed> {
     let body = xml::utf8(body).context("Decoding feed XML")?;
     validate_xml(body.as_bytes())?;
@@ -319,11 +399,24 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
         .parse(body.as_bytes())
         .context("Reading RSS or Atom feed")?;
     let title = parsed.title.as_ref().map(feed_title).unwrap_or_default();
+    let youtube = youtube_channel_id(url).is_some();
     let articles = parsed
         .entries
         .into_iter()
         .take(MAX_ARTICLES)
-        .map(|entry| {
+        .filter_map(|entry| {
+            let video_id = if youtube {
+                // The Atom entry ID is stable across title and metadata edits.
+                // Discard malformed entries instead of trusting arbitrary links.
+                Some(
+                    entry.id
+                        .strip_prefix("yt:video:")
+                        .filter(|id| valid_video_id(id))?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
             let id = if !entry.id.is_empty() {
                 article_hash(&["entry", &entry.id])
             } else if let Some(link) = entry
@@ -340,23 +433,31 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
                 .published
                 .or(entry.updated)
                 .map(|date| date.strftime("%Y-%m-%d").to_string());
-            let text = entry
-                .content
-                .and_then(|content| {
-                    let body = content.body?;
-                    let text = text_content(&body, content.content_type.as_ref());
-                    (!text.is_empty()).then_some(text)
-                })
-                .or_else(|| {
-                    entry.summary.map(|summary| {
-                        text_content(&summary.content, summary.content_type.as_ref())
+            let text = if youtube {
+                String::new()
+            } else {
+                entry
+                    .content
+                    .and_then(|content| {
+                        let body = content.body?;
+                        let text = text_content(&body, content.content_type.as_ref());
+                        (!text.is_empty()).then_some(text)
                     })
-                })
-                .unwrap_or_default();
+                    .or_else(|| {
+                        entry.summary.map(|summary| {
+                            text_content(&summary.content, summary.content_type.as_ref())
+                        })
+                    })
+                    .unwrap_or_default()
+            };
             let title = if title.is_empty() {
                 let preview = clean_title(&text);
                 if preview.is_empty() {
-                    "Untitled article".to_owned()
+                    if youtube {
+                        "Untitled video".to_owned()
+                    } else {
+                        "Untitled article".to_owned()
+                    }
                 } else {
                     preview
                 }
@@ -368,11 +469,12 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
                 title,
                 date,
                 text,
+                video_id,
             };
             if article.id.is_empty() {
                 article.id = article.fingerprint();
             }
-            article
+            Some(article)
         })
         .collect();
     let feed = Feed { title, articles };
@@ -421,6 +523,9 @@ fn local_ip(address: IpAddr) -> bool {
 }
 
 pub fn profile_feed_url(mut url: Url) -> Result<Url> {
+    if let Some(feed) = youtube_subscription_url(&url)? {
+        return crate::store::feed_url(feed.as_str());
+    }
     let path = url.path().strip_suffix('/').unwrap_or(url.path());
     if url.query().is_some()
         || !path.strip_prefix("/@").is_some_and(|name| {
@@ -623,7 +728,15 @@ impl Network {
                     .headers()
                     .get(LOCATION)
                     .context("Redirect has no destination")?;
-                url = redirect_url(&url, location.to_str()?)?;
+                let next = redirect_url(&url, location.to_str()?)?;
+                if let Some(channel) = youtube_channel_id(original) {
+                    ensure!(
+                        youtube_channel_id(&next) == Some(channel)
+                            && next.origin() == url.origin(),
+                        "YouTube channel feed redirect leaves its endpoint"
+                    );
+                }
+                url = next;
                 continue;
             }
 
@@ -774,6 +887,85 @@ mod tests {
             let url = Url::parse(value)?;
             assert_eq!(profile_feed_url(url.clone())?, url);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_youtube_channel_subscriptions() -> Result<()> {
+        let expected = Url::parse(
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
+        )?;
+        for input in [
+            "https://youtube.com/channel/UCabcdefghijklmnopqrstuv/",
+            "http://www.youtube.com/channel/UCabcdefghijklmnopqrstuv",
+            expected.as_str(),
+        ] {
+            assert_eq!(profile_feed_url(Url::parse(input)?)?, expected);
+        }
+        assert_eq!(
+            youtube_channel_id(&expected),
+            Some("UCabcdefghijklmnopqrstuv")
+        );
+        for input in [
+            "https://www.youtube.com/@example",
+            "https://www.youtube.com/channel/UCshort",
+            "https://www.youtube.com:8443/channel/UCabcdefghijklmnopqrstuv",
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv&other=1",
+        ] {
+            assert!(profile_feed_url(Url::parse(input)?).is_err());
+        }
+        let other = Url::parse(
+            "https://youtube.com.example.org/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
+        )?;
+        assert!(youtube_channel_id(&other).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn youtube_feed_keeps_only_valid_video_links() -> Result<()> {
+        let bytes = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+          <id>yt:channel:UCabcdefghijklmnopqrstuv</id><title>Channel</title>
+          <updated>2026-01-02T00:00:00Z</updated>
+          <entry><id>yt:video:AbCdEf_12-3</id><title>Video</title>
+            <published>2026-01-01T00:00:00Z</published>
+            <updated>2026-01-02T00:00:00Z</updated>
+            <link rel="alternate" href="https://example.org/untrusted"/>
+            <summary>Do not retain this description.</summary>
+          </entry>
+          <entry><id>yt:video:invalid</id><title>Bad ID</title>
+            <updated>2026-01-02T00:00:00Z</updated>
+          </entry>
+        </feed>"#;
+        let url = Url::parse(
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
+        )?;
+        let feed = parse(bytes, &url)?;
+        assert_eq!(feed.articles.len(), 1);
+        let article = &feed.articles[0];
+        assert_eq!(article.title, "Video");
+        assert_eq!(article.date.as_deref(), Some("2026-01-01"));
+        assert!(article.text.is_empty());
+        assert_eq!(
+            article.video_url().as_deref(),
+            Some("https://www.youtube.com/watch?v=AbCdEf_12-3")
+        );
+        assert_eq!(article.id, article_hash(&["entry", "yt:video:AbCdEf_12-3"]));
+        let ordinary = parse(bytes, &Url::parse("https://example.org/feed")?)?;
+        assert!(ordinary.articles.iter().all(|article| article.video_id.is_none()));
+        let mut invalid = feed;
+        invalid.articles[0].video_id = Some("bad".to_owned());
+        assert!(invalid.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_article_cache_has_no_video_link() -> Result<()> {
+        let article: Article = serde_json::from_str(
+            r#"{"title":"Old article","date":null,"text":"Text"}"#,
+        )?;
+        assert!(article.video_id.is_none());
+        assert!(article.video_url().is_none());
+        assert!(!serde_json::to_string(&article)?.contains("video_id"));
         Ok(())
     }
 

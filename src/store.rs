@@ -591,6 +591,7 @@ mod tests {
                     title: "Older article".to_owned(),
                     date: None,
                     text: "Cached text".to_owned(),
+                    video_id: None,
                 }],
             },
         )?;
@@ -625,6 +626,7 @@ mod tests {
             title: "Remove this headline".to_owned(),
             date: None,
             text: "Remove this article transcript".to_owned(),
+            video_id: None,
         };
         let incoming = || Feed {
             title: "Example".to_owned(),

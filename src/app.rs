@@ -598,7 +598,7 @@ impl Reader {
                 ui.horizontal_wrapped(|ui| {
                     let field = ui.add(
                         TextEdit::singleline(&mut self.new_url)
-                            .hint_text("Feed or Mastodon profile URL")
+                            .hint_text("Feed, Mastodon or YouTube channel URL")
                             .desired_width(220.0)
                             .char_limit(store::MAX_URL),
                     );
@@ -683,7 +683,7 @@ impl Reader {
             .resizable(true)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Feeds");
+                    ui.strong("Subscriptions");
                     if let Some(index) = self.selected_feed
                         && ui
                             .add_enabled(!self.busy, egui::Button::new("Remove"))
@@ -726,11 +726,39 @@ impl Reader {
                 }
                 ui.separator();
                 let mut selection = None;
+                // Keep actual subscription indices so selection and fetching
+                // still use the same storage and worker paths.
+                let mut entries = Vec::with_capacity(self.subscriptions.len() + 2);
+                entries.push(None);
+                entries.extend(self.subscriptions.iter().enumerate().filter_map(
+                    |(index, feed)| {
+                        crate::feed::youtube_channel_id(&feed.url)
+                            .is_none()
+                            .then_some(Some(index))
+                    },
+                ));
+                let youtube_heading = entries.len();
+                entries.push(None);
+                entries.extend(self.subscriptions.iter().enumerate().filter_map(
+                    |(index, feed)| {
+                        crate::feed::youtube_channel_id(&feed.url)
+                            .is_some()
+                            .then_some(Some(index))
+                    },
+                ));
                 ScrollArea::vertical()
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, self.subscriptions.len(), |ui, rows| {
-                        for index in rows {
+                    .show_rows(ui, 24.0, entries.len(), |ui, rows| {
+                        for position in rows {
+                            let Some(index) = entries[position] else {
+                                ui.strong(if position == youtube_heading {
+                                    "YouTube"
+                                } else {
+                                    "Feeds"
+                                });
+                                continue;
+                            };
                             let feed = &self.subscriptions[index];
                             let title = if feed.title.is_empty() {
                                 feed.url.as_str()
@@ -755,8 +783,14 @@ impl Reader {
                 ui.label("Add a feed URL or import a subscription list.");
                 return;
             };
+            let youtube =
+                crate::feed::youtube_channel_id(&self.subscriptions[feed_index].url).is_some();
             if self.cache.articles.is_empty() {
-                ui.label("No articles cached. Select Fetch selected to update this feed.");
+                ui.label(if youtube {
+                    "No videos cached. Select Fetch selected to check for uploads."
+                } else {
+                    "No articles cached. Select Fetch selected to update this feed."
+                });
                 return;
             }
             ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
@@ -813,14 +847,27 @@ impl Reader {
                             ui.weak(date);
                         }
                         ui.add_space(8.0);
-                        if article.text.is_empty() {
+                        if youtube {
+                            if let Some(link) = article.video_url() {
+                                if ui.button("Copy video link").clicked() {
+                                    ui.ctx().copy_text(link.clone());
+                                }
+                                ui.add(Label::new(link).wrap().selectable(true));
+                            } else {
+                                ui.weak("Fetch this channel again to obtain video links.");
+                            }
+                        } else if article.text.is_empty() {
                             ui.weak("This feed supplied no article text.");
                         } else {
                             ui.add(Label::new(&article.text).wrap().selectable(true));
                         }
                     });
             } else {
-                ui.label("Select an article to read it.");
+                ui.label(if youtube {
+                    "Select a video to copy its link."
+                } else {
+                    "Select an article to read it."
+                });
             }
         });
     }
