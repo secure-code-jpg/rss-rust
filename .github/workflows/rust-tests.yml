@@ -1,0 +1,28 @@
+name: Rust tests
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libdbus-1-dev pkg-config
+      - name: Prepare Rust
+        run: rustup update stable
+      - name: Run unit tests
+        run: cargo +stable test --locked --bin plain-rss
+      - name: Test isolated YouTube parser
+        run: cargo +stable test --locked --test isolation isolated_youtube_parser_returns_only_validated_video_metadata
