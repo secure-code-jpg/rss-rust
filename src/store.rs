@@ -333,15 +333,22 @@ impl Store {
     }
 
     pub fn save_cache(&self, url: &Url, feed: &CachedFeed) -> Result<()> {
+        self.save_cache_tracking_growth(url, feed).map(|_| ())
+    }
+
+    /// Returns true when the cache writer may have evicted other feeds.
+    pub fn save_cache_tracking_growth(&self, url: &Url, feed: &CachedFeed) -> Result<bool> {
         let path = self.article_path(url);
         let data = cache_bytes(feed)?;
         // A replacement of the same size or smaller cannot grow the cache.
         if fs::symlink_metadata(&path)
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() >= data.len() as u64)
         {
-            self.replace(&path, |file| Ok(file.write_all(&data)?))
+            self.replace(&path, |file| Ok(file.write_all(&data)?))?;
+            Ok(false)
         } else {
-            self.cache_writer()?.save_cache_data(path, &data)
+            self.cache_writer()?.save_cache_data(path, &data)?;
+            Ok(true)
         }
     }
 
@@ -606,8 +613,53 @@ mod tests {
         assert!(old_path.try_exists()?);
         let older = store.load_cache(&old_url)?;
         assert!(older.articles.is_empty());
+        assert_eq!(older.new_count(), 0);
         assert!(older.has_history());
         assert!(store.article_path(&current).try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn new_count_tracks_read_refresh_delete_restore_and_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().to_path_buf();
+        fs::create_dir(directory.join("articles"))?;
+        let store = Store {
+            _lock: Arc::new(File::create(directory.join("lock"))?),
+            directory,
+        };
+        let url = feed_url("https://example.org/rss")?;
+        let article = |digit: &str| crate::feed::Article {
+            id: digit.repeat(64),
+            title: "Headline".to_owned(),
+            date: None,
+            text: "Text".to_owned(),
+            video_id: None,
+        };
+        let incoming = |ids: &[&str]| Feed {
+            title: "Example".to_owned(),
+            articles: ids.iter().map(|id| article(id)).collect(),
+        };
+        assert_eq!(store.load_cache(&url)?.new_count(), 0);
+        store.cache_writer()?.save_feed(&url, incoming(&["1", "2"]))?;
+        let mut cache = store.load_cache(&url)?;
+        assert_eq!(cache.new_count(), 2);
+        assert!(cache.mark_read(0, true, |_| anyhow::bail!("Saving failed")).is_err());
+        assert_eq!(cache.new_count(), 2);
+        cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
+        assert_eq!(store.load_cache(&url)?.new_count(), 1);
+        cache.mark_read(0, false, |cache| store.save_cache(&url, cache))?;
+        assert_eq!(cache.new_count(), 1);
+        let deleted = cache.delete(&std::collections::BTreeSet::from([1]))?;
+        store.save_cache(&url, &cache)?;
+        assert_eq!(store.load_cache(&url)?.new_count(), 0);
+        cache.restore(&deleted);
+        store.save_cache(&url, &cache)?;
+        assert_eq!(store.load_cache(&url)?.new_count(), 1);
+        store.cache_writer()?.save_feed(&url, incoming(&["1", "2", "3"]))?;
+        assert_eq!(store.load_cache(&url)?.new_count(), 1);
+        store.cache_writer()?.save_feed(&url, incoming(&["1", "2", "3"]))?;
+        assert_eq!(store.load_cache(&url)?.new_count(), 0);
         Ok(())
     }
 

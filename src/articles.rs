@@ -113,6 +113,12 @@ impl CachedFeed {
         }
     }
 
+    pub fn new_count(&self) -> usize {
+        (0..self.articles.len())
+            .filter(|&index| matches!(self.status(index), Status::New))
+            .count()
+    }
+
     pub fn mark_read(
         &mut self,
         index: usize,
