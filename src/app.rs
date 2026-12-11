@@ -67,6 +67,16 @@ struct FetchReport {
     client: Client,
     outcomes: Vec<(usize, Url, Result<String, FetchProblem>)>,
     stopped: bool,
+    new_counts: HashMap<Url, usize>,
+}
+
+// Read one bounded cache at a time; retain only the counts.
+fn new_counts<'a>(store: &Store, urls: impl IntoIterator<Item = &'a Url>) -> HashMap<Url, usize> {
+    urls.into_iter()
+        .filter_map(|url| {
+            store.load_cache(url).ok().map(|cache| (url.clone(), cache.new_count()))
+        })
+        .collect()
 }
 
 pub fn run(mut client: Result<Client>) -> Result<()> {
@@ -90,8 +100,9 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
     let mut reader = Reader {
         ctx,
         proxy,
-        store,
         subscription_rows: subscription_rows(&subscriptions),
+        new_counts: new_counts(&store, subscriptions.iter().map(|feed| &feed.url)),
+        store,
         subscriptions,
         cache: CachedFeed::default(),
         selected_feed: None,
@@ -125,6 +136,7 @@ struct Reader {
     store: Store,
     subscriptions: Vec<Subscription>,
     subscription_rows: Vec<SubscriptionRow>,
+    new_counts: HashMap<Url, usize>,
     cache: CachedFeed,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
@@ -160,9 +172,14 @@ fn subscription_rows(feeds: &[Subscription]) -> Vec<SubscriptionRow> {
 impl Reader {
     fn select_feed(&mut self, index: usize) {
         self.selected_feed = Some(index);
-        self.cache = match self.store.load_cache(&self.subscriptions[index].url) {
-            Ok(cache) => cache,
+        let url = &self.subscriptions[index].url;
+        self.cache = match self.store.load_cache(url) {
+            Ok(cache) => {
+                self.new_counts.insert(url.clone(), cache.new_count());
+                cache
+            }
             Err(error) => {
+                self.new_counts.remove(url);
                 self.status = Some(format!("Could not read the article cache · {error:#}"));
                 CachedFeed::default()
             }
@@ -176,9 +193,32 @@ impl Reader {
         let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
         self.fetch_problems
             .retain(|url, _| subscribed.contains(url));
+        self.new_counts.retain(|url, _| subscribed.contains(url));
+        for feed in &feeds {
+            if !self.new_counts.contains_key(&feed.url)
+                && let Ok(cache) = self.store.load_cache(&feed.url)
+            {
+                self.new_counts.insert(feed.url.clone(), cache.new_count());
+            }
+        }
         self.subscription_rows = subscription_rows(&feeds);
         self.subscriptions = feeds;
         Ok(())
+    }
+
+    fn refresh_new_counts(&mut self) {
+        self.new_counts = new_counts(&self.store, self.subscriptions.iter().map(|feed| &feed.url));
+        self.ctx.request_repaint();
+    }
+
+    fn update_selected_new_count(&mut self) {
+        if let Some(index) = self.selected_feed {
+            let url = &self.subscriptions[index].url;
+            let count = self.cache.new_count();
+            if self.new_counts.insert(url.clone(), count) != Some(count) {
+                self.ctx.request_repaint();
+            }
+        }
     }
 
     fn add(&mut self) -> Result<()> {
@@ -252,9 +292,14 @@ impl Reader {
         let url = self.subscriptions[index].url.clone();
         let mut cache = self.cache.clone();
         let deleted = cache.delete(indices)?;
-        self.store.save_cache(&url, &cache)?;
+        let saved = self.store.save_cache_tracking_growth(&url, &cache);
+        if !matches!(&saved, Ok(false)) {
+            self.refresh_new_counts();
+        }
+        saved?;
         self.remember(Deletion::Articles { url, deleted });
         self.cache = cache;
+        self.update_selected_new_count();
         self.selected_article = None;
         self.bulk_selection = None;
         self.status = Some(format!(
@@ -272,7 +317,10 @@ impl Reader {
         let Some(deletion) = self.undo.pop_back() else {
             return Ok(());
         };
-        if let Err(error) = self.restore(&deletion) {
+        let result = self.restore(&deletion);
+        // Restoring articles can grow the cache and evict another feed.
+        self.refresh_new_counts();
+        if let Err(error) = result {
             self.undo.push_back(deletion);
             return Err(error);
         }
@@ -332,8 +380,20 @@ impl Reader {
     fn mark_read(&mut self, article: usize, read: bool) -> Result<()> {
         let index = self.selected_feed.context("Select a feed first")?;
         let url = &self.subscriptions[index].url;
-        self.cache
-            .mark_read(article, read, |cache| self.store.save_cache(url, cache))
+        let mut may_have_evicted = false;
+        let result = self.cache.mark_read(article, read, |cache| {
+            // A failed growing write may already have evicted another feed.
+            may_have_evicted = true;
+            may_have_evicted = self.store.save_cache_tracking_growth(url, cache)?;
+            Ok(())
+        });
+        if may_have_evicted {
+            self.refresh_new_counts();
+        }
+        if result.is_ok() {
+            self.update_selected_new_count();
+        }
+        result
     }
 
     fn merge(&mut self, incoming: Vec<Subscription>) -> Result<usize> {
@@ -472,6 +532,7 @@ impl Reader {
         self.stop_fetch = Some(stop.clone());
         self.busy = true;
         self.status = Some(format!("Fetching {} feeds…", subscriptions.len()));
+        let urls: Vec<_> = self.subscriptions.iter().map(|feed| feed.url.clone()).collect();
         std::thread::spawn(move || {
             let count = subscriptions.len();
             let mut outcomes = Vec::with_capacity(count);
@@ -515,6 +576,7 @@ impl Reader {
                 client,
                 outcomes,
                 stopped,
+                new_counts: new_counts(&store, &urls),
             })));
         });
     }
@@ -550,7 +612,9 @@ impl Reader {
                     client,
                     outcomes,
                     stopped,
+                    new_counts,
                 } = *report;
+                self.new_counts = new_counts;
                 self.stop_fetch = None;
                 self.client = client.is_usable().then_some(client);
                 let mut titles = Vec::new();
@@ -558,13 +622,11 @@ impl Reader {
                 let mut failed = 0;
                 let mut skipped = 0;
                 let mut not_started = 0;
-                let mut refresh_selection = false;
                 for (index, url, outcome) in outcomes {
                     match outcome {
                         Ok(title) => {
                             updated += 1;
                             self.fetch_problems.remove(&url);
-                            refresh_selection |= self.selected_feed == Some(index);
                             if self.subscriptions[index].title.is_empty() && !title.is_empty() {
                                 titles.push((index, title));
                             }
@@ -601,7 +663,8 @@ impl Reader {
                         status.push_str(&format!(" · Could not save feed titles ({error:#})"));
                     }
                 }
-                if refresh_selection && let Some(index) = self.selected_feed {
+                // Another feed's fetch may have evicted the selected cache.
+                if let Some(index) = self.selected_feed {
                     let article_id = self
                         .selected_article
                         .map(|article| self.cache.articles[article].id.clone());
@@ -776,7 +839,11 @@ impl Reader {
                             } else {
                                 &feed.title
                             };
-                            if row(ui, title, Some(index) == self.selected_feed)
+                            let label = match self.new_counts.get(&feed.url) {
+                                Some(&count) if count > 0 => format!("{count} new · {title}"),
+                                _ => title.to_owned(),
+                            };
+                            if row(ui, &label, Some(index) == self.selected_feed)
                                 .on_hover_text(feed.url.as_str())
                                 .clicked()
                             {
