@@ -91,6 +91,7 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
         ctx,
         proxy,
         store,
+        subscription_rows: subscription_rows(&subscriptions),
         subscriptions,
         cache: CachedFeed::default(),
         selected_feed: None,
@@ -123,6 +124,7 @@ struct Reader {
     proxy: EventLoopProxy<Notification>,
     store: Store,
     subscriptions: Vec<Subscription>,
+    subscription_rows: Vec<SubscriptionRow>,
     cache: CachedFeed,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
@@ -135,6 +137,24 @@ struct Reader {
     show_fetch_problems: bool,
     status: Option<String>,
     client: Option<Client>,
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionRow {
+    Heading(&'static str),
+    Feed(usize),
+}
+
+fn subscription_rows(feeds: &[Subscription]) -> Vec<SubscriptionRow> {
+    let mut rows = Vec::with_capacity(feeds.len() + 2);
+    for (youtube, heading) in [(false, "Feeds"), (true, "YouTube")] {
+        rows.push(SubscriptionRow::Heading(heading));
+        rows.extend(feeds.iter().enumerate().filter_map(|(index, feed)| {
+            (crate::feed::youtube_channel_id(&feed.url).is_some() == youtube)
+                .then_some(SubscriptionRow::Feed(index))
+        }));
+    }
+    rows
 }
 
 impl Reader {
@@ -156,14 +176,21 @@ impl Reader {
         let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
         self.fetch_problems
             .retain(|url, _| subscribed.contains(url));
+        self.subscription_rows = subscription_rows(&feeds);
         self.subscriptions = feeds;
         Ok(())
     }
 
     fn add(&mut self) -> Result<()> {
-        let url = crate::feed::profile_feed_url(store::feed_url(&self.new_url)?)?;
+        let url = crate::feed::new_subscription_url(store::feed_url(&self.new_url)?)?;
+        let channel = crate::feed::youtube_channel_id(&url);
         ensure!(
-            !self.subscriptions.iter().any(|feed| feed.url == url),
+            !self.subscriptions.iter().any(|feed| {
+                feed.url == url
+                    || channel.is_some_and(|id| {
+                        crate::feed::youtube_channel_id(&feed.url) == Some(id)
+                    })
+            }),
             "Already subscribed to this feed"
         );
         ensure!(
@@ -312,8 +339,10 @@ impl Reader {
     fn merge(&mut self, incoming: Vec<Subscription>) -> Result<usize> {
         let mut feeds = self.subscriptions.clone();
         let before = feeds.len();
-        let mut seen: std::collections::HashSet<_> =
-            feeds.iter().map(|feed| feed.url.clone()).collect();
+        let mut seen = feeds
+            .iter()
+            .map(|feed| crate::feed::profile_feed_url(feed.url.clone()))
+            .collect::<Result<HashSet<_>>>()?;
         feeds.extend(
             incoming
                 .into_iter()
@@ -598,7 +627,7 @@ impl Reader {
                 ui.horizontal_wrapped(|ui| {
                     let field = ui.add(
                         TextEdit::singleline(&mut self.new_url)
-                            .hint_text("Feed or Mastodon profile URL")
+                            .hint_text("Feed, Mastodon or YouTube channel URL")
                             .desired_width(220.0)
                             .char_limit(store::MAX_URL),
                     );
@@ -683,7 +712,7 @@ impl Reader {
             .resizable(true)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Feeds");
+                    ui.strong("Subscriptions");
                     if let Some(index) = self.selected_feed
                         && ui
                             .add_enabled(!self.busy, egui::Button::new("Remove"))
@@ -729,8 +758,18 @@ impl Reader {
                 ScrollArea::vertical()
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, self.subscriptions.len(), |ui, rows| {
-                        for index in rows {
+                    .show_rows(ui, 24.0, self.subscription_rows.len(), |ui, rows| {
+                        for position in rows {
+                            let index = match self.subscription_rows[position] {
+                                SubscriptionRow::Heading(heading) => {
+                                    ui.add_sized(
+                                        [ui.available_width(), 24.0],
+                                        Label::new(RichText::new(heading).strong()),
+                                    );
+                                    continue;
+                                }
+                                SubscriptionRow::Feed(index) => index,
+                            };
                             let feed = &self.subscriptions[index];
                             let title = if feed.title.is_empty() {
                                 feed.url.as_str()
@@ -755,8 +794,14 @@ impl Reader {
                 ui.label("Add a feed URL or import a subscription list.");
                 return;
             };
+            let youtube =
+                crate::feed::youtube_channel_id(&self.subscriptions[feed_index].url).is_some();
             if self.cache.articles.is_empty() {
-                ui.label("No articles cached. Select Fetch selected to update this feed.");
+                ui.label(if youtube {
+                    "No videos cached. Select Fetch selected to check for uploads."
+                } else {
+                    "No articles cached. Select Fetch selected to update this feed."
+                });
                 return;
             }
             ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
@@ -813,14 +858,27 @@ impl Reader {
                             ui.weak(date);
                         }
                         ui.add_space(8.0);
-                        if article.text.is_empty() {
+                        if youtube {
+                            if let Some(link) = article.video_url() {
+                                if ui.button("Copy video link").clicked() {
+                                    ui.ctx().copy_text(link.clone());
+                                }
+                                ui.add(Label::new(link).wrap().selectable(true));
+                            } else {
+                                ui.weak("Fetch this channel again to obtain video links.");
+                            }
+                        } else if article.text.is_empty() {
                             ui.weak("This feed supplied no article text.");
                         } else {
                             ui.add(Label::new(&article.text).wrap().selectable(true));
                         }
                     });
             } else {
-                ui.label("Select an article to read it.");
+                ui.label(if youtube {
+                    "Select a video to copy its link."
+                } else {
+                    "Select an article to read it."
+                });
             }
         });
     }

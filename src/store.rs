@@ -591,6 +591,7 @@ mod tests {
                     title: "Older article".to_owned(),
                     date: None,
                     text: "Cached text".to_owned(),
+                    video_id: None,
                 }],
             },
         )?;
@@ -625,6 +626,7 @@ mod tests {
             title: "Remove this headline".to_owned(),
             date: None,
             text: "Remove this article transcript".to_owned(),
+            video_id: None,
         };
         let incoming = || Feed {
             title: "Example".to_owned(),
@@ -660,6 +662,31 @@ mod tests {
         let restored = store.load_cache(&url)?;
         assert!(matches!(restored.status(0), crate::articles::Status::Read));
         assert_eq!(restored.articles[0].text, article.text);
+        Ok(())
+    }
+
+    #[test]
+    fn youtube_opml_round_trip_preserves_other_feeds_and_deduplicates_channels() -> Result<()> {
+        let bytes = br#"<opml><body>
+            <outline xmlUrl="http://youtube.com/channel/UCabcdefghijklmnopqrstuv/"/>
+            <outline xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv"/>
+            <outline xmlUrl="https://www.youtube.com/feeds/videos.xml?playlist_id=PLexample"/>
+            <outline xmlUrl="https://www.youtube.com/@old.rss"/>
+        </body></opml>"#;
+        let feeds = parse_opml(bytes)?;
+        assert_eq!(feeds.len(), 3);
+        assert_eq!(
+            feeds[0].url.as_str(),
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv"
+        );
+        assert_eq!(
+            feeds[1].url.as_str(),
+            "https://www.youtube.com/feeds/videos.xml?playlist_id=PLexample"
+        );
+        assert_eq!(feeds[2].url.as_str(), "https://www.youtube.com/@old.rss");
+        let mut exported = Vec::new();
+        write_opml(&mut exported, &feeds)?;
+        assert_eq!(parse_opml(&exported)?, feeds);
         Ok(())
     }
 

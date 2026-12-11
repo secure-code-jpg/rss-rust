@@ -153,3 +153,51 @@ fn isolated_worker_fetches_a_gzip_profile_feed_and_ignores_media() -> Result<()>
     );
     Ok(())
 }
+
+// Exercise the actual isolated parser protocol without depending on YouTube,
+// DNS, a browser or a live desktop session.
+#[test]
+fn isolated_youtube_parser_returns_only_validated_video_metadata() -> Result<()> {
+    let mut parser = Command::new(BINARY)
+        .arg("--feed-parser")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = parser.stdout.take().context("missing parser output")?;
+    let mut input = parser.stdin.take().context("missing parser input")?;
+    assert_eq!(message(&mut output)?, "Ready");
+
+    let url = b"https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv";
+    let xml = br#"<feed xmlns="http://www.w3.org/2005/Atom"
+        xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+        xmlns:media="http://search.yahoo.com/mrss/">
+        <id>yt:channel:abcdefghijklmnopqrstuv</id><title>Example</title>
+        <entry><id>yt:video:AbCdEf_12-3</id><title>New video</title>
+          <published>2026-01-01T00:00:00Z</published>
+          <updated>2026-01-01T00:00:00Z</updated>
+          <link rel="alternate" href="https://example.org/not-a-watch-link"/>
+          <media:group><media:thumbnail url="https://example.org/image"/>
+            <media:description>Do not store this</media:description>
+          </media:group>
+        </entry>
+    </feed>"#;
+    let length = u32::try_from(3 + url.len() + xml.len())?;
+    input.write_all(&length.to_be_bytes())?;
+    input.write_all(&[0])?;
+    input.write_all(&u16::try_from(url.len())?.to_be_bytes())?;
+    input.write_all(url)?;
+    input.write_all(xml)?;
+    drop(input);
+    let response = message(&mut output)?;
+    let articles = response["Feed"]["articles"]
+        .as_array()
+        .context("missing video articles")?;
+    assert_eq!(articles.len(), 1);
+    assert_eq!(articles[0]["video_id"], "AbCdEf_12-3");
+    assert_eq!(articles[0]["title"], "New video");
+    assert_eq!(articles[0]["date"], "2026-01-01");
+    assert_eq!(articles[0]["text"], "");
+    assert!(articles[0].get("link").is_none());
+    ensure!(parser.wait()?.success());
+    Ok(())
+}
