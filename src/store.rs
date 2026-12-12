@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -242,6 +242,13 @@ fn write_opml(output: impl Write, feeds: &[Subscription]) -> Result<()> {
     Ok(())
 }
 
+fn write_subscriptions(file: &mut File, feeds: &[Subscription]) -> Result<()> {
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, feeds)?;
+    writer.flush()?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
@@ -309,7 +316,7 @@ impl Store {
 
     pub fn save_subscriptions(&self, feeds: &[Subscription]) -> Result<()> {
         self.replace(&self.directory.join("subscriptions.json"), |file| {
-            serde_json::to_writer(&mut *file, feeds)?;
+            write_subscriptions(file, feeds)?;
             ensure!(
                 file.metadata()?.len() <= MAX_OPML,
                 "Subscription list is too large"
@@ -512,6 +519,66 @@ impl CacheWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subscription_store(root: &Path) -> Result<Store> {
+        Ok(Store {
+            directory: root.to_owned(),
+            _lock: Arc::new(File::create(root.join("lock"))?),
+        })
+    }
+
+    #[test]
+    fn subscription_saves_preserve_json_and_round_trip() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = subscription_store(root.path())?;
+        let mut feeds = (0..MAX_FEEDS)
+            .map(|number| {
+                Ok(Subscription {
+                    title: format!("Feed {number}"),
+                    url: feed_url(&format!("https://example.org/feed/{number}"))?,
+                    local_access: false,
+                    allow_http: false,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for count in [MAX_FEEDS, 1, 0] {
+            if count == 1 {
+                feeds[0].title = "Café \"世界\" \\ news\n".to_owned();
+            }
+            let subscriptions = &feeds[..count];
+            store.save_subscriptions(subscriptions)?;
+            let saved = fs::read(root.path().join("subscriptions.json"))?;
+            assert_eq!(saved, serde_json::to_vec(subscriptions)?);
+            assert_eq!(store.subscriptions(None)?, subscriptions);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_flush_propagates_write_errors() -> Result<()> {
+        let mut full = File::options().write(true).open("/dev/full")?;
+        let error = write_subscriptions(&mut full, &[]).unwrap_err();
+        let cause = error.downcast::<io::Error>()?;
+        assert_eq!(cause.raw_os_error(), Some(libc::ENOSPC));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_subscription_save_preserves_previous_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = subscription_store(root.path())?;
+        store.save_subscriptions(&[])?;
+        let oversized = Subscription {
+            title: "x".repeat(xml::MAX_BYTES - 32),
+            url: feed_url("https://example.org/feed")?,
+            local_access: false,
+            allow_http: false,
+        };
+        let error = store.save_subscriptions(&[oversized]).unwrap_err();
+        assert_eq!(error.to_string(), "Subscription list is too large");
+        assert_eq!(fs::read(root.path().join("subscriptions.json"))?, b"[]");
+        Ok(())
+    }
 
     #[test]
     fn imports_nested_opml_and_exports_only_subscriptions() -> Result<()> {
