@@ -1,6 +1,6 @@
 # Plain RSS
 
-Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE as the target desktop. Add a feed URL or import a subscription list, press **Fetch selected** or **Fetch all**, and select an article to read the text supplied by its feed.
+Plain RSS is a small, text-only feed reader for Linux Wayland, with as the target desktop. Add a feed URL or import a subscription list, press **Fetch selected** or **Fetch all**, and select an article to read the text supplied by its feed.
 
 - Reads RSS and Atom. Import merges subscriptions by URL. Import and export use OPML 2.0 XML with either a `.xml` or `.opml` filename. Export contains subscription titles and URLs.
 - To follow public Mastodon posts, paste a profile URL such as `https://mastodon.social/@Mastodon` or its `.rss` URL. Plain RSS uses the profile's RSS endpoint without visiting the profile page. Posts without a headline use a preview of the post text.
@@ -11,7 +11,7 @@ Plain RSS is a small, text-only feed reader for Linux Wayland, with Fedora KDE a
 - Use **Delete article** for an open article. Choose **Select articles** to pick multiple rows, or **Select all** to delete all cached articles in the feed. **Remove** deletes the selected subscription and its cache. **Ctrl+Z** or **Undo deletion** restores the latest deletion. A bulk deletion counts as one action. The app keeps the latest five actions in memory until you quit.
 - Deleted article titles and text are removed from the cache. The app keeps an opaque identifier so the article stays gone on future fetches, with room for 8,192 saved deletions per feed. Feeds that supply neither an article ID nor a stable link use the displayed content as the identifier.
 
-## Install on Fedora KDE
+## Install 
 
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
@@ -22,7 +22,7 @@ flatpak run local.plainrss.Reader
 
 The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on first install. KDE's desktop portal presents the system file picker for import and export.
 
-## Build your own Flatpak on Fedora
+## Build your own Flatpak - fedora
 
 1. Install the build tools. Use Cargo and Rust 1.95 or newer. `rustc --version` shows your current version.
 
