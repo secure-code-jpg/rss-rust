@@ -1,0 +1,73 @@
+name: Flatpak build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install Flatpak build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream appstream-compose dbus-daemon python3
+          # Flatpak needs bubblewrap user namespaces on the disposable hosted VM.
+          # Do not use this workaround on a persistent or self-hosted runner.
+          if ! bwrap --unshare-user --ro-bind / / -- /usr/bin/true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-user --ro-bind / / -- /usr/bin/true
+          fi
+          rustup update stable
+
+      - name: Install Flatpak runtime and SDK
+        run: |
+          # Install the platform system-wide so the isolated verification
+          # installation can reuse it without downloading another copy.
+          runtime_version=$(sed -n "s/^runtime-version: '\\([^']*\\)'$/\\1/p" packaging/local.plainrss.Reader.yml)
+          test -n "$runtime_version"
+          remote=https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak remote-add --system --if-not-exists flathub "$remote"
+          sudo flatpak install --system --noninteractive --no-related flathub "org.freedesktop.Platform//$runtime_version"
+          flatpak remote-add --user --if-not-exists flathub "$remote"
+          flatpak install --user --noninteractive --no-related flathub \
+            "org.freedesktop.Sdk//$runtime_version" \
+            "org.freedesktop.Sdk.Extension.rust-stable//$runtime_version"
+
+      - name: Build and verify Flatpak
+        run: |
+          if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+            export XDG_RUNTIME_DIR
+            XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/flatpak-runtime.XXXXXX")
+          fi
+          mkdir -p dist
+          bundle=plain-rss-linux-x86_64.flatpak
+          ./packaging/build-flatpak.sh "dist/$bundle"
+          cd dist
+          sha256sum "$bundle" > "$bundle.sha256"
+
+      - name: Upload verified bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: plain-rss-linux-x86_64
+          path: |
+            dist/*.flatpak
+            dist/*.flatpak.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
