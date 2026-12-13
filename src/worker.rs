@@ -211,7 +211,12 @@ pub fn serve_worker() -> Result<()> {
         let url = store::feed_url(std::str::from_utf8(address).context("Invalid request")?)?;
         let allow_http = approval & ALLOW_HTTP != 0;
         let result = network.download(&url, approval & ALLOW_LOCAL != 0, allow_http);
-        if feed::public_http_candidate(&url) && !allow_http {
+        if feed::public_http_candidate(&url)
+            && !allow_http
+            && result
+                .as_ref()
+                .is_err_and(|error| !error.is::<crate::proxy::ProxyError>())
+        {
             result.context(
                 "HTTPS-first fetch failed. For HTTP-only feeds, use Allow HTTP for this feed",
             )

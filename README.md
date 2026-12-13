@@ -76,7 +76,11 @@ The supervisor arranges for a separate, offline parser to receive the bounded do
 
 Downloads, decompressed feed bodies, and normalized XML are each limited to 4 MiB. Feed and OPML parsers work on UTF-8 after decoding the input, reject DTDs and misplaced XML declarations, and limit attributes on each element.
 
-HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. If an HTTP(S) proxy is configured in the environment, public feed requests respect that proxy and `NO_PROXY`. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback. The app checks destination addresses for each redirect. A configured proxy is trusted to resolve and route its requests.
+HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback. The app checks destination addresses locally even when a proxy is used. The proxy is trusted to resolve and route its own upstream requests.
+
+After HTTPS-first upgrades and on every redirect, Plain RSS selects `HTTPS_PROXY` for HTTPS or `HTTP_PROXY` for HTTP, then falls back to `ALL_PROXY`. If only one proxy is set, it applies to both schemes. Lowercase names work too, with uppercase taking precedence. Only HTTP and HTTPS CONNECT proxies are supported. An empty, invalid, unsupported, or unreachable selected proxy stops the request without a direct retry.
+
+With no proxy configured, requests go directly to the feed. Approved local origins and hosts matching `NO_PROXY` always go direct. Use comma-separated `ureq` patterns such as `example.org,*.example.org` or `*` for all hosts. Redirects must pass the same address and approval checks.
 
 Public feeds entered with an HTTP URL are fetched over HTTPS by default. For a known HTTP-only feed, **Allow HTTP for this feed** opts that subscription into unencrypted requests to its original origin. **Require HTTPS** revokes the exception. HTTP exceptions stay in app storage and are excluded from OPML. The local-feed approval remains separate.
 

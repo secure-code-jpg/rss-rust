@@ -18,7 +18,7 @@ use ureq::http::{
 use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 
-use crate::{dns::SystemDns, xml};
+use crate::{dns::SystemDns, proxy::ProxyRoutes, xml};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::{Host, Url};
 
@@ -639,21 +639,15 @@ pub fn parse_download(bytes: &[u8], url: &Url, gzip: bool) -> Result<Feed> {
 
 pub struct Network {
     dns: Arc<SystemDns>,
-    proxy: Option<ureq::Proxy>,
+    proxies: ProxyRoutes,
     tls: TlsConfig,
 }
 
 impl Network {
     pub fn load() -> Self {
-        let proxy = ureq::Proxy::try_from_env().filter(|proxy| {
-            matches!(
-                proxy.protocol(),
-                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-            )
-        });
         Self {
             dns: Arc::new(SystemDns::load()),
-            proxy,
+            proxies: ProxyRoutes::load(|name| std::env::var_os(name)),
             tls: load_tls(),
         }
     }
@@ -671,12 +665,6 @@ impl Network {
             .port_or_known_default()
             .context("Feed URL has no port")?;
         let feed_ports = [80, 443, initial_port];
-        let ports: std::collections::BTreeSet<_> = feed_ports
-            .into_iter()
-            .chain(std::iter::once(53))
-            .chain(self.proxy.as_ref().map(ureq::Proxy::port))
-            .collect();
-        crate::sandbox::restrict_download_ports(ports);
         for hop in 0..=4 {
             ensure!(
                 !matches!(url.host(), Some(Host::Ipv6(_))),
@@ -700,6 +688,18 @@ impl Network {
                 feed_ports.contains(&port),
                 "Redirect uses a different nonstandard port"
             );
+            let uri: Uri = url.as_str().parse().context("Invalid HTTP feed URL")?;
+            let proxy = self.proxies.select(&uri, allow_local)?;
+            if hop == 0 {
+                // Landlock cannot be widened later. HTTP is confined to the
+                // initial origin, but HTTPS redirects may leave NO_PROXY.
+                let mut ports = std::collections::BTreeSet::from([80, 443, initial_port, 53]);
+                ports.extend(proxy.map(ureq::Proxy::port));
+                if youtube_channel_id(original).is_none() {
+                    ports.extend(self.proxies.https_port());
+                }
+                crate::sandbox::restrict_download_ports(ports);
+            }
             let lookup_deadline = deadline.min(Instant::now() + Duration::from_secs(6));
             let addresses: Vec<SocketAddr> = self
                 .dns
@@ -714,19 +714,12 @@ impl Network {
                 "No permitted IPv4 address for {host}"
             );
 
-            let uri: Uri = url.as_str().parse().context("Invalid HTTP feed URL")?;
-            // Local feeds are always contacted directly, so their URLs stay off a proxy.
-            let proxy = self
-                .proxy
-                .as_ref()
-                .filter(|proxy| !allow_local && !proxy.is_no_proxy(&uri))
-                .cloned();
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "Feed request timed out");
             let config = ureq::Agent::config_builder()
-                .proxy(proxy.clone())
+                .proxy(proxy.cloned())
                 .tls_config(self.tls.clone())
-                .https_only(url.scheme() == "https" && proxy.is_none())
+                .https_only(url.scheme() == "https")
                 .max_redirects(0)
                 .max_redirects_will_error(false)
                 .max_response_header_size(48 * 1024)
@@ -740,20 +733,26 @@ impl Network {
                 DefaultConnector::default(),
                 RequestResolver {
                     addresses,
-                    proxy,
                     dns: self.dns.clone(),
                     deadline,
                 },
             );
-            let mut response = agent
+            let response = agent
                 .get(uri)
                 .header(
                     "Accept",
                     "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1",
                 )
                 .header(ACCEPT_ENCODING, "gzip, identity")
-                .call()
-                .context("Fetching feed")?;
+                .call();
+            let mut response = if proxy.is_some() {
+                response.map_err(|error| match error {
+                    ureq::Error::StatusCode(code) => anyhow::anyhow!("Feed returned HTTP {code}"),
+                    _ => crate::proxy::ProxyError::RequestFailed.into(),
+                })?
+            } else {
+                response.context("Fetching feed")?
+            };
             if matches!(
                 response.status(),
                 StatusCode::MOVED_PERMANENTLY
@@ -840,7 +839,6 @@ fn load_tls() -> TlsConfig {
 #[derive(Debug)]
 struct RequestResolver {
     addresses: Vec<SocketAddr>,
-    proxy: Option<ureq::Proxy>,
     dns: Arc<SystemDns>,
     deadline: Instant,
 }
@@ -849,21 +847,16 @@ impl Resolver for RequestResolver {
     fn resolve(
         &self,
         uri: &Uri,
-        _: &ureq::config::Config,
+        config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let mut result = self.empty();
-        if let Some(proxy) = &self.proxy
-            && proxy.uri().scheme() == uri.scheme()
-            && proxy.uri().authority() == uri.authority()
-        {
-            let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
-            let fallback_port = if uri.scheme_str() == Some("https") {
-                443
-            } else {
-                80
-            };
-            let port = uri.port_u16().unwrap_or(fallback_port);
+        if let Some(proxy) = config.proxy() {
+            if proxy.uri() != uri {
+                return Err(ureq::Error::HostNotFound);
+            }
+            let host = proxy.host();
+            let port = proxy.port();
             let budget = self
                 .deadline
                 .saturating_duration_since(Instant::now())
@@ -888,6 +881,30 @@ impl Resolver for RequestResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_follows_upgrades_and_redirects() -> Result<()> {
+        let routes = ProxyRoutes::load(|name| match name {
+            "HTTP_PROXY" => Some("plain.invalid:8001".into()),
+            "HTTPS_PROXY" => Some("secure.invalid:8002".into()),
+            "NO_PROXY" => Some("direct.invalid".into()),
+            _ => None,
+        });
+        let port = |url: &Url| -> Result<Option<u16>> {
+            let uri = url.as_str().parse()?;
+            Ok(routes.select(&uri, false)?.map(ureq::Proxy::port))
+        };
+        let original = Url::parse("http://news.invalid/feed")?;
+        assert_eq!(port(&initial_fetch_url(&original, false)?)?, Some(8002));
+        let http = initial_fetch_url(&original, true)?;
+        assert_eq!(port(&http)?, Some(8001));
+        let https = redirect_url(&http, "https://next.invalid/feed")?;
+        assert_eq!(port(&https)?, Some(8002));
+        let direct = redirect_url(&https, "https://direct.invalid/feed")?;
+        assert_eq!(port(&direct)?, None);
+        assert_eq!(port(&redirect_url(&direct, https.as_str())?)?, Some(8002));
+        Ok(())
+    }
 
     #[test]
     fn public_http_upgrades_and_exceptions_stay_on_the_original_origin() -> Result<()> {

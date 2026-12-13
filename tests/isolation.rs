@@ -70,12 +70,26 @@ fn isolated_worker_fetches_a_gzip_profile_feed_and_ignores_media() -> Result<()>
     let address = listener.local_addr()?;
     let mut worker = Command::new(BINARY)
         .arg("--fetch-supervisor")
+        .env("HTTP_PROXY", "socks5://127.0.0.1:1080")
+        .env("HTTPS_PROXY", "http://user:secret@proxy.invalid:99999")
+        .env("NO_PROXY", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let mut output = worker.stdout.take().unwrap();
     let mut input = worker.stdin.take().unwrap();
     assert_eq!(message(&mut output)?, "Ready");
+
+    // HTTPS-first must reject the selected proxy before looking up the feed.
+    // This documentation address also fails the destination filter.
+    let public = b"http://192.0.2.1/feed";
+    input.write_all(&((public.len() + 1) as u32).to_be_bytes())?;
+    input.write_all(&[0])?;
+    input.write_all(public)?;
+    assert_eq!(
+        message(&mut output)?["Error"],
+        "Invalid proxy configuration. Check the proxy environment variables."
+    );
 
     let ipv6 = b"http://[::1]/feed";
     input.write_all(&((ipv6.len() + 1) as u32).to_be_bytes())?;
