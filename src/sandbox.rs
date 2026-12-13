@@ -63,7 +63,7 @@ pub fn pin_to_one_cpu() -> Result<()> {
     Ok(())
 }
 
-pub fn restrict_gui(supervisor_pid: Option<u32>) -> Result<bool> {
+pub fn restrict_gui(supervisor_pids: &[u32]) -> Result<bool> {
     // Desktop IPC, rendering, application storage and the Rust thread runtime.
     let mut rules: BTreeMap<_, _> = [
         libc::SYS_read,
@@ -235,14 +235,15 @@ pub fn restrict_gui(supervisor_pid: Option<u32>) -> Result<bool> {
             SeccompCondition::new(2, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, 0)?,
         ])?],
     );
-    if let Some(pid) = supervisor_pid {
-        rules.insert(
-            libc::SYS_kill,
-            vec![SeccompRule::new(vec![
-                condition(0, SeccompCmpOp::Eq, pid as i32)?,
+    if !supervisor_pids.is_empty() {
+        let mut cleanup = Vec::with_capacity(supervisor_pids.len());
+        for &pid in supervisor_pids {
+            cleanup.push(SeccompRule::new(vec![
+                condition(0, SeccompCmpOp::Eq, i32::try_from(pid)?)?,
                 condition(1, SeccompCmpOp::Eq, libc::SIGKILL)?,
-            ])?],
-        );
+            ])?);
+        }
+        rules.insert(libc::SYS_kill, cleanup);
     }
     rules.insert(
         libc::SYS_tgkill,
@@ -794,7 +795,7 @@ pub fn check() -> Result<()> {
         status.success(),
         "fetch worker isolation failed its self-check"
     );
-    let abstract_sockets_scoped = restrict_gui(None)?;
+    let abstract_sockets_scoped = restrict_gui(&[])?;
     ensure!(
         socket_allowed(libc::AF_UNIX),
         "GUI cannot create desktop sockets"

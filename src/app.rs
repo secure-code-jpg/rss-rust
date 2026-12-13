@@ -39,7 +39,7 @@ enum Notification {
     Import(Client, Result<Option<Vec<Subscription>>>),
     Export(Result<bool>),
     FetchProgress(String),
-    Fetch(Box<(Client, FetchReport)>),
+    Fetch(Box<(Vec<Client>, FetchReport)>),
 }
 
 enum FetchTarget {
@@ -97,11 +97,22 @@ impl Evictions {
     }
 }
 
+#[cfg(test)]
 fn fetch_batch(
     store: &Store,
     subscriptions: Vec<(usize, Subscription)>,
     stop: &AtomicBool,
-    mut fetch: impl FnMut(usize, &Subscription) -> Result<crate::feed::Feed, FetchProblem>,
+    fetch: impl FnMut(usize, &Subscription) -> Result<crate::feed::Feed, FetchProblem> + Send,
+) -> FetchReport {
+    fetch_pool(store, subscriptions, stop, &mut [fetch], |f, i, sub| f(i, sub))
+}
+
+fn fetch_pool<C: Send>(
+    store: &Store,
+    subscriptions: Vec<(usize, Subscription)>,
+    stop: &AtomicBool,
+    clients: &mut [C],
+    fetch: impl Fn(&mut C, usize, &Subscription) -> Result<crate::feed::Feed, FetchProblem> + Sync,
 ) -> FetchReport {
     let mut report = FetchReport {
         outcomes: Vec::with_capacity(subscriptions.len()),
@@ -109,42 +120,69 @@ fn fetch_batch(
         evictions: Evictions::default(),
     };
     let mut writer = store.cache_writer();
-    for (position, (index, sub)) in subscriptions.into_iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            report.stopped = true;
-            break;
+    let count = subscriptions.len();
+    let jobs = std::sync::Mutex::new(subscriptions.into_iter().enumerate());
+    let unavailable = writer.as_ref().err().map(|error| {
+        crate::feed::clean_title(&format!("Could not open article cache: {error:#}"))
+    });
+    std::thread::scope(|scope| {
+        // No queued article bodies. Only this receiver owns the cache writer.
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        let jobs = &jobs;
+        let unavailable = &unavailable;
+        let fetch = &fetch;
+        let run = move |client: &mut C, send: std::sync::mpsc::SyncSender<_>| {
+            loop {
+                let job = {
+                    let mut pending = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    pending.next()
+                };
+                let Some((position, (index, sub))) = job else { break };
+                let result = if !sub.local_access && crate::feed::local_candidate(&sub.url) {
+                    Err(FetchProblem::NeedsLocalApproval)
+                } else if let Some(message) = unavailable {
+                    Err(FetchProblem::Failed(message.clone()))
+                } else {
+                    fetch(client, position, &sub)
+                };
+                if send.send((index, sub, result)).is_err() {
+                    break;
+                }
+            }
+        };
+        for client in clients.iter_mut().take(count) {
+            let sender = send.clone();
+            scope.spawn(move || run(client, sender));
         }
-        let outcome = (|| {
-            if !sub.local_access && crate::feed::local_candidate(&sub.url) {
-                return Err(FetchProblem::NeedsLocalApproval);
-            }
-            let cache = writer.as_mut().map_err(|error| {
-                FetchProblem::Failed(crate::feed::clean_title(&format!(
-                    "Could not open article cache: {error:#}"
-                )))
-            })?;
-            let feed = fetch(position, &sub)?;
-            let title = if sub.title.is_empty() {
-                feed.title.clone()
-            } else {
-                String::new()
-            };
-            let count = cache
-                .save_feed_with_evictions(&sub.url, feed, |path| {
-                    report.evictions.record(path);
+        drop(send);
+        for (index, sub, result) in receive {
+            let outcome = result.and_then(|feed| {
+                let title = if sub.title.is_empty() {
+                    feed.title.clone()
+                } else {
+                    String::new()
+                };
+                let count = writer.as_mut().map_err(|_| FetchProblem::NotStarted)?
+                    .save_feed_with_evictions(&sub.url, feed, |path| {
+                        report.evictions.record(path);
+                    })
+                    .map_err(FetchProblem::failed)?;
+                // The same feed can be evicted and later repopulated in this batch.
+                if !report.evictions.files.is_empty() {
+                    report.evictions.files.remove(&store.article_path(&sub.url));
+                }
+                Ok(SavedFeed {
+                    title,
+                    new_count: count,
                 })
-                .map_err(FetchProblem::failed)?;
-            // The same feed can be evicted and later repopulated in this batch.
-            if !report.evictions.files.is_empty() {
-                report.evictions.files.remove(&store.article_path(&sub.url));
-            }
-            Ok(SavedFeed {
-                title,
-                new_count: count,
-            })
-        })();
-        report.outcomes.push((index, sub.url, outcome));
-    }
+            });
+            report.outcomes.push((index, sub.url, outcome));
+        }
+    });
+    report.stopped = report.outcomes.len() < count;
     report
 }
 
@@ -170,10 +208,10 @@ fn set_count(counts: &mut HashMap<Url, usize>, url: &Url, count: usize) -> bool 
     }
 }
 
-pub fn run(mut client: Result<Client>) -> Result<()> {
+pub fn run(mut clients: Result<Vec<Client>>) -> Result<()> {
     let store = Store::open()?;
     let subscriptions = store
-        .subscriptions(client.as_mut().ok())
+        .subscriptions(clients.as_mut().ok().and_then(|pool| pool.first_mut()))
         .context("Reading saved subscriptions")?;
     let event_loop = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -184,11 +222,17 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
             let _ = repaint_proxy.send_event(Notification::Repaint(deadline));
         }
     });
-    let (client, status) = match client {
-        Ok(client) => (Some(client), None),
+    let mut spare = Vec::new();
+    let (client, status) = match clients {
+        Ok(mut pool) => {
+            let first = pool.pop();
+            spare = pool;
+            (first, None)
+        }
         Err(error) => (None, Some(format!("Fetching unavailable · {error:#}"))),
     };
-    let reader = Reader::new(ctx, proxy, store, subscriptions, client, status);
+    let mut reader = Reader::new(ctx, proxy, store, subscriptions, client, status);
+    reader.spare = spare;
     let mut app = Desktop {
         reader,
         display: None,
@@ -221,6 +265,7 @@ struct Reader<P = EventLoopProxy<Notification>> {
     show_fetch_problems: bool,
     status: Option<String>,
     client: Option<Client>,
+    spare: Vec<Client>,
 }
 
 #[derive(Clone, Copy)]
@@ -273,6 +318,7 @@ impl<P> Reader<P> {
             show_fetch_problems: false,
             status,
             client,
+            spare: Vec::new(),
         };
         if !reader.subscriptions.is_empty() {
             reader.select_feed(0);
@@ -803,9 +849,11 @@ impl Reader {
             return;
         }
         let subscriptions = self.fetch_targets(target);
-        let Some(mut client) = self.client.take_if(|_| !subscriptions.is_empty()) else {
+        let Some(client) = self.client.take_if(|_| !subscriptions.is_empty()) else {
             return;
         };
+        let mut clients = std::mem::take(&mut self.spare);
+        clients.push(client);
         let proxy = self.proxy.clone();
         let store = self.store.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -814,7 +862,7 @@ impl Reader {
         self.status = Some(format!("Fetching {} feeds…", subscriptions.len()));
         std::thread::spawn(move || {
             let count = subscriptions.len();
-            let report = fetch_batch(&store, subscriptions, &stop, |position, subscription| {
+            let report = fetch_pool(&store, subscriptions, &stop, &mut clients, |client, position, subscription| {
                 if !client.is_usable() {
                     return Err(FetchProblem::NotStarted);
                 }
@@ -829,7 +877,7 @@ impl Reader {
                     )
                     .map_err(FetchProblem::failed)
             });
-            let _ = proxy.send_event(Notification::Fetch(Box::new((client, report))));
+            let _ = proxy.send_event(Notification::Fetch(Box::new((clients, report))));
         });
     }
 
@@ -847,7 +895,7 @@ impl Reader {
         self.busy = false;
         let status = match notification {
             Notification::Import(client, result) => {
-                self.client = client.is_usable().then_some(client);
+                self.client = client.is_usable().then_some(client).or_else(|| self.spare.pop());
                 match result {
                     Ok(Some(feeds)) => self
                         .merge(feeds)
@@ -860,9 +908,11 @@ impl Reader {
             Notification::Export(Ok(false)) => return,
             Notification::Export(Err(error)) => Err(error),
             Notification::Fetch(report) => {
-                let (client, report) = *report;
+                let (mut clients, report) = *report;
                 self.stop_fetch = None;
-                self.client = client.is_usable().then_some(client);
+                clients.retain(Client::is_usable);
+                self.client = clients.pop();
+                self.spare = clients;
                 Ok(self.finish_fetch(report))
             }
             Notification::Repaint(_) | Notification::FetchProgress(_) => unreachable!(),
@@ -941,7 +991,7 @@ impl Reader {
                     .clicked()
             {
                 stop.store(true, Ordering::Relaxed);
-                self.status = Some("Stopping after the current feed…".to_owned());
+                self.status = Some("Finishing active fetches…".to_owned());
             }
         });
         if !self.busy
