@@ -16,7 +16,7 @@ use winit::window::{Theme, Window, WindowId};
 
 use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::render::Painter;
-use crate::store::{self, Store, Subscription};
+use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
 use crate::worker::Client;
 
 const MAX_UNDO: usize = 5;
@@ -29,7 +29,7 @@ enum Deletion {
     Feed {
         index: usize,
         subscription: Subscription,
-        cache: CachedFeed,
+        cache: RemovedCache,
     },
 }
 
@@ -97,29 +97,7 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
         Ok(client) => (Some(client), None),
         Err(error) => (None, Some(format!("Fetching unavailable · {error:#}"))),
     };
-    let mut reader = Reader {
-        ctx,
-        proxy,
-        subscription_rows: subscription_rows(&subscriptions),
-        new_counts: new_counts(&store, subscriptions.iter().map(|feed| &feed.url)),
-        store,
-        subscriptions,
-        cache: CachedFeed::default(),
-        selected_feed: None,
-        selected_article: None,
-        bulk_selection: None,
-        undo: VecDeque::new(),
-        new_url: String::new(),
-        busy: false,
-        stop_fetch: None,
-        fetch_problems: HashMap::new(),
-        show_fetch_problems: false,
-        status,
-        client,
-    };
-    if !reader.subscriptions.is_empty() {
-        reader.select_feed(0);
-    }
+    let reader = Reader::new(ctx, proxy, store, subscriptions, client, status);
     let mut app = Desktop {
         reader,
         display: None,
@@ -130,14 +108,17 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
     app.error.map_or(Ok(()), Err)
 }
 
-struct Reader {
+struct Reader<P = EventLoopProxy<Notification>> {
     ctx: egui::Context,
-    proxy: EventLoopProxy<Notification>,
+    proxy: P,
     store: Store,
     subscriptions: Vec<Subscription>,
     subscription_rows: Vec<SubscriptionRow>,
     new_counts: HashMap<Url, usize>,
     cache: CachedFeed,
+    cache_error: Option<CacheError>,
+    cache_stamp: Option<store::CacheStamp>,
+    confirming_reset: bool,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
     bulk_selection: Option<BTreeSet<usize>>,
@@ -169,18 +150,59 @@ fn subscription_rows(feeds: &[Subscription]) -> Vec<SubscriptionRow> {
     rows
 }
 
-impl Reader {
+impl<P> Reader<P> {
+    fn new(
+        ctx: egui::Context,
+        proxy: P,
+        store: Store,
+        subscriptions: Vec<Subscription>,
+        client: Option<Client>,
+        status: Option<String>,
+    ) -> Self {
+        let mut reader = Self {
+            ctx,
+            proxy,
+            subscription_rows: subscription_rows(&subscriptions),
+            new_counts: new_counts(&store, subscriptions.iter().map(|feed| &feed.url)),
+            store,
+            subscriptions,
+            cache: CachedFeed::default(),
+            cache_error: None,
+            cache_stamp: None,
+            confirming_reset: false,
+            selected_feed: None,
+            selected_article: None,
+            bulk_selection: None,
+            undo: VecDeque::new(),
+            new_url: String::new(),
+            busy: false,
+            stop_fetch: None,
+            fetch_problems: HashMap::new(),
+            show_fetch_problems: false,
+            status,
+            client,
+        };
+        if !reader.subscriptions.is_empty() {
+            reader.select_feed(0);
+        }
+        reader
+    }
+
     fn select_feed(&mut self, index: usize) {
         self.selected_feed = Some(index);
+        self.cache_error = None;
+        self.confirming_reset = false;
         let url = &self.subscriptions[index].url;
-        self.cache = match self.store.load_cache(url) {
-            Ok(cache) => {
+        self.cache = match self.store.load_selection(url) {
+            Ok((cache, stamp)) => {
+                self.cache_stamp = stamp;
                 self.new_counts.insert(url.clone(), cache.new_count());
                 cache
             }
             Err(error) => {
                 self.new_counts.remove(url);
-                self.status = Some(format!("Could not read the article cache · {error:#}"));
+                self.cache_stamp = None;
+                self.cache_error = Some(error);
                 CachedFeed::default()
             }
         };
@@ -190,6 +212,11 @@ impl Reader {
 
     fn apply_subscriptions(&mut self, feeds: Vec<Subscription>) -> Result<()> {
         self.store.save_subscriptions(&feeds)?;
+        self.install_subscriptions(feeds);
+        Ok(())
+    }
+
+    fn install_subscriptions(&mut self, feeds: Vec<Subscription>) {
         let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
         self.fetch_problems
             .retain(|url, _| subscribed.contains(url));
@@ -203,7 +230,6 @@ impl Reader {
         }
         self.subscription_rows = subscription_rows(&feeds);
         self.subscriptions = feeds;
-        Ok(())
     }
 
     fn refresh_new_counts(&mut self) {
@@ -255,14 +281,14 @@ impl Reader {
     fn remove(&mut self, index: usize) -> Result<()> {
         let mut feeds = self.subscriptions.clone();
         let subscription = feeds.remove(index);
-        let cache = self.store.load_cache(&subscription.url)?;
-        self.store.remove_cache(&subscription.url)?;
-        if let Err(error) = self.apply_subscriptions(feeds) {
-            self.store
-                .save_cache(&subscription.url, &cache)
-                .context("Restoring articles after the feed removal failed")?;
-            return Err(error);
-        }
+        let cache = self.store.remove_subscription(&subscription.url, &feeds)?;
+        self.install_subscriptions(feeds);
+        self.status = Some(match &cache {
+            RemovedCache::Retained(error) => {
+                format!("Feed removed · Cache kept · Undo restores only the subscription · {error}")
+            }
+            _ => "Feed removed · Ctrl+Z to undo".to_owned(),
+        });
         self.remember(Deletion::Feed {
             index,
             subscription,
@@ -270,13 +296,45 @@ impl Reader {
         });
         if self.subscriptions.is_empty() {
             self.selected_feed = None;
+            self.cache_error = None;
+            self.cache_stamp = None;
+            self.confirming_reset = false;
             self.selected_article = None;
             self.bulk_selection = None;
             self.cache = CachedFeed::default();
         } else {
             self.select_feed(index.min(self.subscriptions.len() - 1));
         }
-        self.status = Some("Feed removed · Ctrl+Z to undo".to_owned());
+        Ok(())
+    }
+
+    fn finish_reset(&mut self, discard: bool) -> Result<()> {
+        ensure!(
+            std::mem::take(&mut self.confirming_reset),
+            "Select Reset cache first"
+        );
+        if !discard {
+            return Ok(());
+        }
+        ensure!(!self.busy, "Wait for the current operation to finish");
+        let index = self.selected_feed.context("Select a feed first")?;
+        let url = &self.subscriptions[index].url;
+        let stamp = self
+            .cache_error
+            .as_ref()
+            .and_then(CacheError::damage)
+            .context("This cache cannot be reset")?;
+        if let Err(error) = self.store.reset_damaged_cache(url, stamp) {
+            self.select_feed(index);
+            return Err(error);
+        }
+        self.undo.retain(|action| match action {
+            Deletion::Articles { url: previous, .. } => previous != url,
+            Deletion::Feed { subscription, .. } => &subscription.url != url,
+        });
+        self.fetch_problems.remove(url);
+        self.select_feed(index);
+        self.status = Some("Cache reset · Use Fetch selected to update this feed".to_owned());
         Ok(())
     }
 
@@ -292,11 +350,16 @@ impl Reader {
         let url = self.subscriptions[index].url.clone();
         let mut cache = self.cache.clone();
         let deleted = cache.delete(indices)?;
-        let saved = self.store.save_cache_tracking_growth(&url, &cache);
+        let saved = self
+            .store
+            .save_cache_tracking_growth(&url, &cache, &mut self.cache_stamp);
         if !matches!(&saved, Ok(false)) {
             self.refresh_new_counts();
         }
-        saved?;
+        if let Err(error) = saved {
+            self.select_feed(index);
+            return Err(error);
+        }
         self.remember(Deletion::Articles { url, deleted });
         self.cache = cache;
         self.update_selected_new_count();
@@ -322,6 +385,9 @@ impl Reader {
         self.refresh_new_counts();
         if let Err(error) = result {
             self.undo.push_back(deletion);
+            if let Some(index) = self.selected_feed {
+                self.select_feed(index);
+            }
             return Err(error);
         }
         Ok(())
@@ -349,10 +415,7 @@ impl Reader {
                 let url = &subscription.url;
                 if let Some(existing) = self.subscriptions.iter().position(|feed| &feed.url == url)
                 {
-                    let current = self.store.load_cache(url)?;
-                    if !current.has_history() && current.articles.is_empty() {
-                        self.store.save_cache(url, cache)?;
-                    }
+                    self.store.restore_subscription(url, cache, None)?;
                     self.select_feed(existing);
                 } else {
                     ensure!(
@@ -362,16 +425,15 @@ impl Reader {
                     let mut feeds = self.subscriptions.clone();
                     let index = (*index).min(feeds.len());
                     feeds.insert(index, subscription.clone());
-                    self.store.save_cache(url, cache)?;
-                    if let Err(error) = self.apply_subscriptions(feeds) {
-                        self.store
-                            .remove_cache(url)
-                            .context("Removing articles after restoring the feed failed")?;
-                        return Err(error);
-                    }
+                    self.store.restore_subscription(url, cache, Some(&feeds))?;
+                    self.install_subscriptions(feeds);
                     self.select_feed(index);
                 }
-                self.status = Some("Feed restored".to_owned());
+                self.status = Some(if self.cache_error.is_some() {
+                    "Subscription restored · Cached articles, reading history and saved deletions remain unavailable"
+                } else {
+                    "Feed restored"
+                }.to_owned());
             }
         }
         Ok(())
@@ -384,7 +446,9 @@ impl Reader {
         let result = self.cache.mark_read(article, read, |cache| {
             // A failed growing write may already have evicted another feed.
             may_have_evicted = true;
-            may_have_evicted = self.store.save_cache_tracking_growth(url, cache)?;
+            may_have_evicted =
+                self.store
+                    .save_cache_tracking_growth(url, cache, &mut self.cache_stamp)?;
             Ok(())
         });
         if may_have_evicted {
@@ -392,6 +456,8 @@ impl Reader {
         }
         if result.is_ok() {
             self.update_selected_new_count();
+        } else {
+            self.select_feed(index);
         }
         result
     }
@@ -458,7 +524,9 @@ impl Reader {
         );
         Ok(())
     }
+}
 
+impl Reader {
     fn file_dialog(&mut self, window: Arc<Window>, importing: bool) {
         if self.busy {
             return;
@@ -861,6 +929,31 @@ impl Reader {
                 ui.label("Add a feed URL or import a subscription list.");
                 return;
             };
+            if let Some(error) = &self.cache_error {
+                ui.label(error.to_string());
+                ui.label("Remove keeps the unreadable file. Undo restores only the subscription. Cached articles, reading history and saved deletions may remain unavailable.");
+                if error.damage().is_some() {
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        if self.confirming_reset {
+                            ui.label("Permanently discard cached articles, reading history and saved deletions for this feed? This also clears its undo history.");
+                            ui.horizontal_wrapped(|ui| {
+                                let cancel = ui.button("Cancel").clicked();
+                                let discard = ui.button("Permanently discard cache").clicked();
+                                if (cancel || discard)
+                                    && let Err(error) = self.finish_reset(!cancel)
+                                {
+                                    self.status = Some(format!("{error:#}"));
+                                }
+                            });
+                        } else if ui.button("Reset cache…").clicked() {
+                            self.confirming_reset = true;
+                        }
+                    });
+                } else {
+                    ui.label("Check the file and its permissions, then select the feed again.");
+                }
+                return;
+            }
             let youtube =
                 crate::feed::youtube_channel_id(&self.subscriptions[feed_index].url).is_some();
             if self.cache.articles.is_empty() {
@@ -1220,5 +1313,175 @@ impl ApplicationHandler<Notification> for Desktop {
         {
             display.window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feed::{Article, Feed};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn start(root: &Path) -> Result<Reader<()>> {
+        let store = Store::open_in(root.to_owned())?;
+        let feeds = store.subscriptions(None)?;
+        Ok(Reader::new(
+            egui::Context::default(),
+            (),
+            store,
+            feeds,
+            None,
+            None,
+        ))
+    }
+
+    fn populate(reader: &Reader<()>, url: &Url) -> Result<()> {
+        reader.store.cache_writer()?.save_feed(
+            url,
+            Feed {
+                title: String::new(),
+                articles: vec![Article {
+                    id: "1".repeat(64),
+                    title: "News".to_owned(),
+                    date: None,
+                    text: String::new(),
+                    video_id: None,
+                }],
+            },
+        )
+    }
+
+    #[test]
+    fn damaged_cache_survives_remove_undo_restart_and_cancel() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let url = store::feed_url("https://news.example/feed")?;
+        let path = reader.store.article_path(&url);
+        fs::write(&path, b"{")?;
+        reader.new_url = url.to_string();
+        reader.add()?;
+        assert!(reader.cache_error.is_some());
+        assert!(!reader.new_counts.contains_key(&url));
+        reader.remove(0)?;
+        assert!(reader.store.subscriptions(None)?.is_empty());
+        assert!(reader.selected_feed.is_none());
+        assert_eq!(fs::read(&path)?, b"{");
+        reader.undo_deletion()?;
+        assert!(reader.cache_error.is_some());
+        drop(reader);
+
+        let mut reader = start(root.path())?;
+        assert!(reader.cache_error.is_some());
+        reader.confirming_reset = true;
+        reader.finish_reset(false)?;
+        assert!(reader.finish_reset(true).is_err());
+        assert!(populate(&reader, &url).is_err());
+        assert_eq!(fs::read(&path)?, b"{");
+        reader.confirming_reset = true;
+        reader.finish_reset(true)?;
+        assert!(!path.try_exists()?);
+        assert_eq!(reader.new_counts[&url], 0);
+        populate(&reader, &url)?;
+        drop(reader);
+        let reader = start(root.path())?;
+        assert_eq!(reader.new_counts[&url], 1);
+        assert_eq!(reader.cache.articles.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_edits_cannot_overwrite_damaged_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let url = store::feed_url("https://news.example/feed")?;
+        populate(&reader, &url)?;
+        reader.new_url = url.to_string();
+        reader.add()?;
+        reader.mark_read(0, true)?;
+        reader.mark_read(0, false)?;
+        let path = reader.store.article_path(&url);
+        fs::write(&path, b"{")?;
+        assert!(reader.delete_articles(&BTreeSet::from([0])).is_err());
+        assert!(reader.undo.is_empty());
+        assert!(!reader.new_counts.contains_key(&url));
+        assert!(reader.cache_error.is_some());
+        assert_eq!(fs::read(path)?, b"{");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_subscription_writes_preserve_cache_and_undo() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let url = store::feed_url("https://news.example/feed")?;
+        populate(&reader, &url)?;
+        reader.new_url = url.to_string();
+        reader.add()?;
+        let path = reader.store.article_path(&url);
+        let original = fs::read(&path)?;
+        let list = root.path().join("subscriptions.json");
+        let hold = root.path().join("held");
+        fs::rename(&list, &hold)?;
+        fs::create_dir(&list)?;
+        assert!(reader.remove(0).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(reader.selected_feed, Some(0));
+        assert!(reader.undo.is_empty());
+        assert_eq!(reader.new_counts[&url], 1);
+        fs::remove_dir(&list)?;
+        fs::rename(&hold, &list)?;
+        reader.remove(0)?;
+        assert!(!path.try_exists()?);
+        fs::rename(&list, &hold)?;
+        fs::create_dir(&list)?;
+        assert!(reader.undo_deletion().is_err());
+        assert!(!path.try_exists()?);
+        assert_eq!(reader.undo.len(), 1);
+        assert!(reader.subscriptions.is_empty());
+        assert!(reader.new_counts.is_empty());
+        fs::remove_dir(&list)?;
+        fs::rename(&hold, &list)?;
+        reader.undo_deletion()?;
+        assert_eq!(reader.new_counts[&url], 1);
+        assert_eq!(reader.store.subscriptions(None)?, reader.subscriptions);
+        assert_eq!(reader.cache.articles.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cache_removal_keeps_data_and_allows_undo() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let url = store::feed_url("https://news.example/feed")?;
+        populate(&reader, &url)?;
+        reader.new_url = url.to_string();
+        reader.add()?;
+        let path = reader.store.article_path(&url);
+        let original = fs::read(&path)?;
+        let articles = root.path().join("articles");
+        fs::set_permissions(&articles, fs::Permissions::from_mode(0o500))?;
+        reader.remove(0)?;
+        assert!(reader.store.subscriptions(None)?.is_empty());
+        assert_eq!(fs::read(&path)?, original);
+        reader.undo_deletion()?;
+        assert_eq!(reader.new_counts[&url], 1);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0))?;
+        reader.select_feed(0);
+        assert!(matches!(reader.cache_error, Some(CacheError::Permission)));
+        assert!(!reader.new_counts.contains_key(&url));
+        assert!(populate(&reader, &url).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&path, b"{")?;
+        reader.select_feed(0);
+        reader.confirming_reset = true;
+        assert!(reader.finish_reset(true).is_err());
+        assert_eq!(fs::read(&path)?, b"{");
+        assert_eq!(reader.subscriptions.len(), 1);
+        assert!(reader.cache_error.is_some());
+        fs::set_permissions(articles, fs::Permissions::from_mode(0o700))?;
+        Ok(())
     }
 }
