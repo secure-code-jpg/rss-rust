@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -360,7 +360,7 @@ impl Store {
     }
 
     fn read_cache(path: &Path) -> Result<CachedFeed> {
-        let file = match File::options()
+        let mut file = match File::options()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(path)
@@ -376,13 +376,15 @@ impl Store {
             metadata.is_file() && metadata.len() <= MAX_ARTICLE_FILE,
             "Invalid article cache file"
         );
-        let mut reader = std::io::BufReader::new(file.take(MAX_ARTICLE_FILE + 1));
-        let mut feed: CachedFeed = serde_json::from_reader(&mut reader)?;
-        feed.validate()?;
+        let mut bytes = vec![0; usize::try_from(metadata.len())?];
+        file.read_exact(&mut bytes)?;
         ensure!(
-            reader.fill_buf()?.is_empty(),
-            "Unexpected data in article cache"
+            file.metadata()?.len() == metadata.len(),
+            "Article cache size changed while reading"
         );
+        let mut feed: CachedFeed = serde_json::from_slice(&bytes)?;
+        drop(bytes);
+        feed.validate()?;
         feed.migrate();
         Ok(feed)
     }
@@ -641,6 +643,60 @@ mod tests {
         fs::hard_link(&first, &second)?;
         assert!(export_opml(&second, &[]).is_err());
         assert_eq!(fs::read_to_string(&first)?, "existing content");
+        Ok(())
+    }
+
+    #[test]
+    fn cache_reader_handles_missing_empty_and_legacy_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("feed.json");
+        assert!(Store::read_cache(&path)?.articles.is_empty());
+        fs::write(&path, br#"{"title":"","articles":[]}"#)?;
+        assert!(Store::read_cache(&path)?.articles.is_empty());
+
+        let legacy = br#"{"title":"Feed","articles":[{"title":"Old","text":"Body"}]}"#;
+        fs::write(&path, legacy)?;
+        let feed = Store::read_cache(&path)?;
+        assert_eq!(feed.articles.len(), 1);
+        assert_eq!(feed.articles[0].id, feed.articles[0].fingerprint());
+        assert!(feed.has_history());
+        Ok(())
+    }
+
+    #[test]
+    fn cache_reader_rejects_invalid_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("feed.json");
+        for invalid in [
+            r#"{"title":"","articles":["#,
+            "invalid",
+            r#"{"title":"","articles":[]} {}"#,
+            r#"{"title":"","articles":[]} garbage"#,
+            r#"{"title":"","articles":[],"extra":1}"#,
+            r#"{"title":"","articles":[],"history":{"bad":{"read":true,"new":false,"last_seen":1}}}"#,
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(Store::read_cache(&path).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_reader_enforces_size_and_file_type() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("feed.json");
+        let mut data = cache_bytes(&CachedFeed::default())?;
+        data.resize(usize::try_from(MAX_ARTICLE_FILE)?, b' ');
+        fs::write(&path, &data)?;
+        Store::read_cache(&path)?;
+
+        let link = root.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(Store::read_cache(&link).is_err());
+        assert!(Store::read_cache(root.path()).is_err());
+
+        File::options().append(true).open(&path)?.write_all(b" ")?;
+        assert!(Store::read_cache(&path).is_err());
         Ok(())
     }
 
