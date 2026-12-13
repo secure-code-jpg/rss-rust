@@ -169,7 +169,9 @@ impl CachedFeed {
             if !self.articles.iter().any(|article| &article.id == id) {
                 self.articles
                     .insert(entry.index.min(self.articles.len()), entry.article.clone());
-                self.history.insert(id.clone(), entry.state);
+                let mut state = entry.state;
+                state.new = state.new && state.last_seen == self.generation;
+                self.history.insert(id.clone(), state);
             }
         }
         while self.articles.len() > MAX_ARTICLES {

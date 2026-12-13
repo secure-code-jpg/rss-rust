@@ -742,6 +742,82 @@ mod tests {
         Ok(())
     }
 
+    fn numbered_feed(numbers: std::ops::Range<usize>) -> Feed {
+        Feed {
+            title: String::new(),
+            articles: numbers
+                .map(|number| crate::feed::Article {
+                    id: format!("{number:064x}"),
+                    title: number.to_string(),
+                    date: None,
+                    text: String::new(),
+                    video_id: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn undo_uses_the_last_successfully_saved_generation() -> Result<()> {
+        use crate::articles::Status;
+        use std::collections::BTreeSet;
+
+        let root = tempfile::tempdir()?;
+        let store = subscription_store(root.path())?;
+        fs::create_dir(root.path().join("articles"))?;
+        let url = feed_url("https://example.org/feed")?;
+        let mut cache = CachedFeed::default();
+        cache.refresh(numbered_feed(1..2));
+        let deleted = cache.delete(&BTreeSet::from([0]))?;
+        store.save_cache(&url, &cache)?;
+
+        let mut invalid = numbered_feed(2..3);
+        invalid.title.push('\0');
+        assert!(store.cache_writer()?.save_feed(&url, invalid).is_err());
+        let mut unchanged = store.load_cache(&url)?;
+        unchanged.restore(&deleted);
+        assert!(matches!(unchanged.status(0), Status::New));
+
+        store.cache_writer()?.save_feed(&url, numbered_feed(2..3))?;
+        let mut refreshed = store.load_cache(&url)?;
+        refreshed.restore(&deleted);
+        store.save_cache(&url, &refreshed)?;
+        let restored = store.load_cache(&url)?;
+        assert_eq!(restored.new_count(), 1);
+        assert!(matches!(restored.status(0), Status::Unread));
+        assert!(matches!(restored.status(1), Status::New));
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_undo_preserves_read_state_and_order_in_a_full_cache() -> Result<()> {
+        use crate::articles::Status;
+        use crate::feed::MAX_ARTICLES;
+        use std::collections::BTreeSet;
+
+        let mut cache = CachedFeed::default();
+        cache.refresh(numbered_feed(0..2));
+        cache.refresh(numbered_feed(0..4));
+        cache.mark_read(0, true, |_| Ok(()))?;
+        let bulk = cache.delete(&BTreeSet::from([0, 1, 2]))?;
+        let single = cache.delete(&BTreeSet::from([0]))?;
+        cache.refresh(numbered_feed(4..5));
+        cache.refresh(numbered_feed(5..5 + MAX_ARTICLES));
+        cache.restore(&single);
+        cache.restore(&bulk);
+
+        assert_eq!(cache.articles.len(), MAX_ARTICLES);
+        assert_eq!(cache.new_count(), MAX_ARTICLES - 4);
+        assert!(matches!(cache.status(0), Status::Read));
+        for index in 1..4 {
+            assert!(matches!(cache.status(index), Status::Unread));
+        }
+        for (index, article) in cache.articles[..4].iter().enumerate() {
+            assert_eq!(article.title, index.to_string());
+        }
+        cache.validate()
+    }
+
     #[test]
     fn new_count_tracks_read_refresh_delete_restore_and_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
