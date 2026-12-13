@@ -21,7 +21,7 @@ pub const MAX_FEEDS: usize = 1_000;
 pub const MAX_URL: usize = 2_048;
 const MAX_OPML: u64 = xml::MAX_BYTES as u64;
 const MAX_ARTICLE_FILE: u64 = 4 * 1024 * 1024;
-const MAX_ARTICLE_CACHE: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_ARTICLE_CACHE: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Subscription {
@@ -419,18 +419,18 @@ impl Store {
             .unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub fn save_cache(&self, url: &Url, feed: &CachedFeed) -> Result<()> {
-        self.save_cache_tracking_growth(url, feed, &mut None)
-            .map(drop)
+        self.save_cache_with_evictions(url, feed, &mut None, |_| {})
     }
 
-    /// Returns true when the write actually evicted another cache or its articles.
-    pub fn save_cache_tracking_growth(
+    pub fn save_cache_with_evictions(
         &self,
         url: &Url,
         feed: &CachedFeed,
         selected: &mut Option<CacheStamp>,
-    ) -> Result<bool> {
+        evicted: impl FnMut(&Path),
+    ) -> Result<()> {
         let path = self.article_path(url);
         // A selected feed was already decoded. Reject stale edits without
         // parsing the whole file on every mark-read or delete.
@@ -442,16 +442,15 @@ impl Store {
         };
         let data = cache_bytes(feed)?;
         let growing = expected.map_or(0, |stamp| stamp.size) < u64::try_from(data.len())?;
-        let mut evicted = false;
         let saved = if growing {
             self.cache_writer()?
-                .save_cache_data(path, expected, &data, |_| evicted = true)?
+                .save_cache_data(path, expected, &data, evicted)?
         } else {
             self.replace(&path, |file| Ok(file.write_all(&data)?))?
         };
         // The rename has committed. If stat fails, revalidate on the next edit.
         *selected = saved.metadata().ok().map(|meta| CacheStamp::new(&meta));
-        Ok(evicted)
+        Ok(())
     }
 
     fn read_cache(path: &Path) -> Result<CachedFeed, CacheError> {
@@ -532,7 +531,7 @@ impl Store {
         })
     }
 
-    fn check_cache(path: &Path, expected: CacheStamp) -> Result<()> {
+    pub(crate) fn check_cache(path: &Path, expected: CacheStamp) -> Result<()> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
             meta.is_file() && CacheStamp::new(&meta) == expected,
@@ -582,6 +581,7 @@ impl Store {
         url: &Url,
         cache: &RemovedCache,
         feeds: Option<&[Subscription]>,
+        evicted: impl FnMut(&Path),
     ) -> Result<()> {
         // Only roll back a file we created. A retained or more recent cache
         // belongs to the user even if saving the subscription list fails.
@@ -593,7 +593,7 @@ impl Store {
                     path,
                     None,
                     &cache_bytes(cache)?,
-                    |_| {},
+                    evicted,
                 )?;
                 created = Some(CacheStamp::new(&file.metadata().context(
                     "Restored cache retained because its identity could not be checked",
@@ -689,6 +689,7 @@ struct Eviction {
 }
 
 impl CacheWriter<'_> {
+    #[cfg(test)]
     pub fn save_feed(&mut self, url: &Url, feed: Feed) -> Result<()> {
         self.save_feed_with_evictions(url, feed, |_| {}).map(drop)
     }
@@ -708,13 +709,14 @@ impl CacheWriter<'_> {
         let protected = cached.has_history() && cached.articles.is_empty();
         drop(cached);
         let saved = self.save_cache_data(self.store.article_path(url), stamp, &data, evicted)?;
-        if protected && let Some(entry) = self.files.back_mut() {
-            if let Ok(meta) = saved.metadata() {
-                if meta.len() == entry.size {
-                    entry.protected = Some(CacheStamp::new(&meta));
-                } else {
-                    self.needs_rescan = true;
-                }
+        if protected
+            && let Some(entry) = self.files.back_mut()
+            && let Ok(meta) = saved.metadata()
+        {
+            if meta.len() == entry.size {
+                entry.protected = Some(CacheStamp::new(&meta));
+            } else {
+                self.needs_rescan = true;
             }
         }
         Ok(count)
