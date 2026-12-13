@@ -424,7 +424,7 @@ impl Store {
             .map(drop)
     }
 
-    /// Returns true when the cache writer may have evicted other feeds.
+    /// Returns true when the write actually evicted another cache or its articles.
     pub fn save_cache_tracking_growth(
         &self,
         url: &Url,
@@ -442,15 +442,16 @@ impl Store {
         };
         let data = cache_bytes(feed)?;
         let growing = expected.map_or(0, |stamp| stamp.size) < u64::try_from(data.len())?;
+        let mut evicted = false;
         let saved = if growing {
             self.cache_writer()?
-                .save_cache_data(path, expected, &data)?
+                .save_cache_data(path, expected, &data, |_| evicted = true)?
         } else {
             self.replace(&path, |file| Ok(file.write_all(&data)?))?
         };
         // The rename has committed. If stat fails, revalidate on the next edit.
         *selected = saved.metadata().ok().map(|meta| CacheStamp::new(&meta));
-        Ok(growing)
+        Ok(evicted)
     }
 
     fn read_cache(path: &Path) -> Result<CachedFeed, CacheError> {
@@ -519,13 +520,15 @@ impl Store {
         files.sort_unstable_by_key(|(time, _, _)| *time);
         let files = files
             .into_iter()
-            .map(|(_, path, size)| (path, size))
+            .map(|(_, path, size)| CacheFile::new(path, size))
             .collect();
         Ok(CacheWriter {
             store: self,
             files,
             bytes,
             needs_rescan: false,
+            #[cfg(test)]
+            inspections: 0,
         })
     }
 
@@ -586,9 +589,12 @@ impl Store {
         if let RemovedCache::Saved(cache) = cache {
             let path = self.article_path(url);
             if Self::read_cache_file(&path)?.is_none() {
-                let file =
-                    self.cache_writer()?
-                        .save_cache_data(path, None, &cache_bytes(cache)?)?;
+                let file = self.cache_writer()?.save_cache_data(
+                    path,
+                    None,
+                    &cache_bytes(cache)?,
+                    |_| {},
+                )?;
                 created = Some(CacheStamp::new(&file.metadata().context(
                     "Restored cache retained because its identity could not be checked",
                 )?));
@@ -648,11 +654,31 @@ pub enum RemovedCache {
     Retained(anyhow::Error),
 }
 
+struct CacheFile {
+    path: PathBuf,
+    size: u64,
+    // This exact version has no safely reclaimable bytes. It still counts
+    // against the budget and keeps its place in oldest-first order.
+    protected: Option<CacheStamp>,
+}
+
+impl CacheFile {
+    fn new(path: PathBuf, size: u64) -> Self {
+        Self {
+            path,
+            size,
+            protected: None,
+        }
+    }
+}
+
 pub struct CacheWriter<'a> {
     store: &'a Store,
-    files: VecDeque<(PathBuf, u64)>,
+    files: VecDeque<CacheFile>,
     bytes: u64,
     needs_rescan: bool,
+    #[cfg(test)]
+    inspections: usize,
 }
 
 struct Eviction {
@@ -664,12 +690,41 @@ struct Eviction {
 
 impl CacheWriter<'_> {
     pub fn save_feed(&mut self, url: &Url, feed: Feed) -> Result<()> {
+        self.save_feed_with_evictions(url, feed, |_| {}).map(drop)
+    }
+
+    /// Return the saved new-article count. Report each committed eviction
+    /// immediately, even if a later rename fails and the save returns an error.
+    pub fn save_feed_with_evictions(
+        &mut self,
+        url: &Url,
+        feed: Feed,
+        evicted: impl FnMut(&Path),
+    ) -> Result<usize> {
         let (mut cached, stamp) = self.store.load_selection(url)?;
         cached.refresh(feed);
         let data = cache_bytes(&cached)?;
+        let count = cached.new_count();
+        let protected = cached.has_history() && cached.articles.is_empty();
         drop(cached);
-        self.save_cache_data(self.store.article_path(url), stamp, &data)
-            .map(drop)
+        let saved = self.save_cache_data(self.store.article_path(url), stamp, &data, evicted)?;
+        if protected && let Some(entry) = self.files.back_mut() {
+            if let Ok(meta) = saved.metadata() {
+                if meta.len() == entry.size {
+                    entry.protected = Some(CacheStamp::new(&meta));
+                } else {
+                    self.needs_rescan = true;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn destination(&self, path: &Path) -> Option<usize> {
+        // Both paths come from the same articles directory and generated name.
+        self.files
+            .iter()
+            .position(|file| file.path.as_os_str() == path.as_os_str())
     }
 
     fn save_cache_data(
@@ -677,6 +732,7 @@ impl CacheWriter<'_> {
         path: PathBuf,
         expected: Option<CacheStamp>,
         data: &[u8],
+        evicted: impl FnMut(&Path),
     ) -> Result<File> {
         if self.needs_rescan {
             *self = self.store.cache_writer()?;
@@ -686,9 +742,9 @@ impl CacheWriter<'_> {
             size <= MAX_ARTICLE_FILE,
             "Feed exceeds the article cache limit"
         );
-        let mut destination = self.files.iter().position(|(file, _)| file == &path);
+        let mut destination = self.destination(&path);
         let previous = expected.map_or(0, |stamp| stamp.size);
-        if destination.map(|i| self.files[i].1) != expected.map(|stamp| stamp.size) {
+        if destination.map(|i| self.files[i].size) != expected.map(|stamp| stamp.size) {
             self.needs_rescan = true;
             bail!("Article cache changed before saving");
         }
@@ -715,17 +771,17 @@ impl CacheWriter<'_> {
             let incoming = Store::stage_cache(&path, data)?;
             self.prepare_evictions(&mut plan, &mut scratch)?;
             let saved = self
-                .commit_with_evictions(&path, expected, plan, incoming)
+                .commit_with_evictions(&path, expected, plan, incoming, evicted)
                 .context("Could not finish saving the feed. Earlier evictions may remain")?;
             // Removed entries may have shifted the destination.
-            destination = self.files.iter().position(|(file, _)| file == &path);
+            destination = self.destination(&path);
             saved
         };
         if let Some(index) = destination {
             self.files.remove(index);
         }
         self.bytes = total;
-        self.files.push_back((path, size));
+        self.files.push_back(CacheFile::new(path, size));
         self.needs_rescan = false;
         Ok(saved)
     }
@@ -739,15 +795,32 @@ impl CacheWriter<'_> {
     ) -> Result<(Vec<Eviction>, u64)> {
         let mut plan = Vec::new();
         let mut reclaimed = 0u64;
-        for (index, (path, size)) in self.files.iter().enumerate() {
+        for (index, entry) in self.files.iter_mut().enumerate() {
+            let CacheFile {
+                path,
+                size,
+                protected,
+            } = entry;
             if Some(index) == destination || *size == 0 || *size > MAX_ARTICLE_FILE {
                 continue;
+            }
+            if protected.is_some_and(|stamp| Store::check_cache(path, stamp).is_ok()) {
+                continue;
+            }
+            *protected = None;
+            #[cfg(test)]
+            {
+                self.inspections += 1;
             }
             let (mut feed, original) = match Store::read_cache_file(path) {
                 Ok(Some(entry)) if entry.1.size == *size => entry,
                 // Unreadable files stay charged in full. A different observed
                 // length invalidates the batch's accounting, even for bad JSON.
-                Err(error) if error.damage().is_none_or(|stamp| stamp.size == *size) => continue,
+                Err(error) if error.damage().is_none_or(|stamp| stamp.size == *size) => {
+                    // Do not remember transient read failures.
+                    *protected = error.damage();
+                    continue;
+                }
                 _ => {
                     self.needs_rescan = true;
                     bail!("Article cache changed during eviction planning");
@@ -755,6 +828,7 @@ impl CacheWriter<'_> {
             };
             let retained = if feed.has_history() {
                 if feed.articles.is_empty() {
+                    *protected = Some(original);
                     continue;
                 }
                 feed.articles.clear();
@@ -765,6 +839,7 @@ impl CacheWriter<'_> {
                 0
             };
             if retained >= *size {
+                *protected = Some(original);
                 continue;
             }
             let saving = size
@@ -800,7 +875,7 @@ impl CacheWriter<'_> {
             if entry.retained == 0 {
                 continue;
             }
-            let path = &self.files[entry.index].0;
+            let path = &self.files[entry.index].path;
             if offset != 0 {
                 let (mut feed, stamp) =
                     Store::read_cache_file(path)?.context("Eviction candidate disappeared")?;
@@ -826,6 +901,7 @@ impl CacheWriter<'_> {
         expected: Option<CacheStamp>,
         plan: Vec<Eviction>,
         incoming: (tempfile::NamedTempFile, CacheStamp),
+        mut evicted: impl FnMut(&Path),
     ) -> Result<File> {
         let check_destination = || match expected {
             Some(stamp) => Store::check_cache(path, stamp),
@@ -844,27 +920,40 @@ impl CacheWriter<'_> {
                 .index
                 .checked_sub(removed)
                 .context("Invalid eviction index")?;
-            let (old_path, size) = self
+            let file = self
                 .files
                 .get_mut(index)
                 .context("Missing eviction candidate")?;
-            Store::check_cache(old_path, entry.original)?;
+            Store::check_cache(&file.path, entry.original)?;
             let total = self
                 .bytes
-                .checked_sub(*size)
+                .checked_sub(file.size)
                 .and_then(|bytes| bytes.checked_add(entry.retained))
                 .context("Invalid eviction total")?;
             if let Some((temp, stamp)) = entry.replacement {
                 Store::check_cache(&temp, stamp)?;
-                temp.persist(old_path)?;
-                *size = entry.retained;
+                temp.persist(&file.path)?;
+                self.bytes = total;
+                file.size = entry.retained;
+                evicted(&file.path);
+                // Rename may change ctime. Only memoize the file we installed.
+                let meta = fs::symlink_metadata(&file.path)?;
+                ensure!(
+                    meta.is_file()
+                        && meta.dev() == stamp.device
+                        && meta.ino() == stamp.inode
+                        && meta.len() == file.size,
+                    "Evicted cache changed after replacement"
+                );
+                file.protected = Some(CacheStamp::new(&meta));
             } else {
                 ensure!(entry.retained == 0, "Missing history replacement");
                 removed = removed.checked_add(1).context("Too many evictions")?;
-                fs::remove_file(old_path)?;
+                fs::remove_file(&file.path)?;
+                self.bytes = total;
+                evicted(&file.path);
                 self.files.remove(index);
             }
-            self.bytes = total;
         }
         check_destination()?;
         Store::check_cache(incoming.path(), incoming_stamp)?;
@@ -1245,7 +1334,8 @@ mod tests {
                 .save_cache_data(
                     path.clone(),
                     store.load_selection(&url)?.1,
-                    &cache_bytes(&cache)?
+                    &cache_bytes(&cache)?,
+                    |_| {},
                 )
                 .is_err()
         );
@@ -1254,7 +1344,7 @@ mod tests {
         for (title, free) in [("a", 0), ("", 1), ("b", 0)] {
             cache.articles[0].title = title.to_owned();
             let stamp = store.load_selection(&url)?.1;
-            writer.save_cache_data(path.clone(), stamp, &cache_bytes(&cache)?)?;
+            writer.save_cache_data(path.clone(), stamp, &cache_bytes(&cache)?, |_| {})?;
             assert_eq!(writer.bytes, MAX_ARTICLE_CACHE - free);
             assert_eq!(writer.bytes, store.cache_writer()?.bytes);
             assert_eq!(store.load_cache(&url)?.articles.len(), 1);
@@ -1306,7 +1396,7 @@ mod tests {
             feed_url("https://second.example/")?,
         ];
         for url in &urls {
-            writer.save_cache_data(store.article_path(url), None, &populated)?;
+            writer.save_cache_data(store.article_path(url), None, &populated, |_| {})?;
         }
         let new = feed_url("https://incoming.example/")?;
         writer.save_feed(&new, numbered_feed(10..14))?;
@@ -1351,7 +1441,7 @@ mod tests {
         );
         let missing = root.path().join("missing/cache.json");
         let error = writer
-            .save_cache_data(missing, None, &cache_bytes(&CachedFeed::default())?)
+            .save_cache_data(missing, None, &cache_bytes(&CachedFeed::default())?, |_| {})
             .err()
             .context("Creation should fail")?;
         assert_eq!(
@@ -1411,7 +1501,10 @@ mod tests {
                 ));
             }
             fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500))?;
-            let result = writer.commit_with_evictions(&path, stamp, plan, incoming);
+            let mut committed = Vec::new();
+            let result = writer.commit_with_evictions(&path, stamp, plan, incoming, |file| {
+                committed.push(file.to_owned())
+            });
             fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
             let error = result.unwrap_err();
             if fail_eviction {
@@ -1421,6 +1514,8 @@ mod tests {
             }
             drop(error);
             assert_eq!(fs::read(&path)?, before);
+            assert_eq!(committed.len(), if fail_eviction { 1 } else { 2 });
+            assert_eq!(committed[0], store.article_path(&first));
             assert_eq!(store.load_cache(&first)?.new_count(), 0);
             assert_eq!(
                 store.load_cache(&second)?.new_count(),
@@ -1437,6 +1532,100 @@ mod tests {
             assert_eq!(reopened.cache_writer()?.bytes, total);
             assert_eq!(reopened.load_cache(&target)?.articles.len(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_evictions_inspect_protected_files_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in(root.path().to_owned())?;
+        let mut cache = CachedFeed::default();
+        cache.refresh(numbered_feed(0..1));
+        let incoming = cache_bytes(&cache)?.len();
+        cache.articles.clear();
+        let history = cache_bytes(&cache)?;
+        for i in 0..100 {
+            let url = feed_url(&format!("https://history.example/{i}"))?;
+            fs::write(store.article_path(&url), &history)?;
+        }
+        let damaged = store.article_path(&feed_url("https://damaged.example/")?);
+        fs::write(&damaged, b"{")?;
+        // Each populated cache releases exactly one incoming file's size.
+        leave_free(&store, u64::try_from(3 * (incoming + history.len()))?)?;
+        let mut writer = store.cache_writer()?;
+        for i in 0..3 {
+            let mut feed = numbered_feed(0..1);
+            feed.articles[0].text = "a".repeat(history.len());
+            writer.save_feed(&feed_url(&format!("https://old.example/{i}"))?, feed)?;
+        }
+        for i in 0..3 {
+            let url = feed_url(&format!("https://new.example/{i}"))?;
+            let old = feed_url(&format!("https://old.example/{i}"))?;
+            let mut evicted = Vec::new();
+            let count = writer.save_feed_with_evictions(&url, numbered_feed(0..1), |path| {
+                evicted.push(path.to_owned())
+            })?;
+            assert_eq!(count, 1);
+            assert_eq!(evicted, [store.article_path(&old)]);
+            assert_eq!(writer.inspections, 101 + i + 1);
+            assert_eq!(writer.bytes, MAX_ARTICLE_CACHE);
+            assert_eq!(store.cache_writer()?.bytes, writer.bytes);
+            assert_eq!(fs::read(store.article_path(&old))?, history);
+        }
+        let mut scratch = Vec::new();
+        for _ in 0..2 {
+            let before = writer.inspections;
+            assert!(
+                writer
+                    .plan_evictions(None, MAX_ARTICLE_CACHE, &mut scratch)
+                    .is_err()
+            );
+            assert_eq!(writer.inspections - before, 3);
+            assert_eq!(writer.bytes, MAX_ARTICLE_CACHE);
+        }
+        assert_eq!(fs::read(damaged)?, b"{");
+        drop(store);
+        let reopened = Store::open_in(root.path().to_owned())?;
+        let writer = reopened.cache_writer()?;
+        assert_eq!(writer.bytes, MAX_ARTICLE_CACHE);
+        assert!(writer.files.iter().all(|file| file.protected.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_and_external_change_restore_eligibility() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in(root.path().to_owned())?;
+        let url = feed_url("https://replaced.example/")?;
+        let path = store.article_path(&url);
+        let mut writer = store.cache_writer()?;
+        writer.save_feed(&url, numbered_feed(0..1))?;
+        let populated = fs::read(&path)?;
+        let mut scratch = Vec::new();
+        for _ in 0..2 {
+            writer.save_feed(&url, numbered_feed(0..0))?;
+            let before = writer.inspections;
+            assert!(writer.plan_evictions(None, 1, &mut scratch).is_err());
+            assert_eq!(writer.inspections, before);
+            writer.save_feed(&url, numbered_feed(0..1))?;
+            assert!(writer.plan_evictions(Some(0), 1, &mut scratch).is_err());
+            let (plan, _) = writer.plan_evictions(None, 1, &mut scratch)?;
+            assert_eq!(plan.len(), 1);
+            assert_eq!(writer.inspections, before + 1);
+            assert_eq!(writer.bytes, fs::metadata(&path)?.len());
+        }
+
+        // A same-size replacement outside the writer must invalidate the stamp.
+        let mut history = store.load_cache(&url)?;
+        history.articles.clear();
+        let mut padded = cache_bytes(&history)?;
+        padded.resize(populated.len(), b' ');
+        fs::write(&path, padded)?;
+        let mut writer = store.cache_writer()?;
+        assert!(writer.plan_evictions(None, 1, &mut scratch).is_err());
+        store.replace(&path, |file| Ok(file.write_all(&populated)?))?;
+        assert!(writer.plan_evictions(None, 1, &mut scratch).is_ok());
+        assert_eq!(writer.inspections, 2);
         Ok(())
     }
 
