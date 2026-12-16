@@ -148,25 +148,63 @@ fn fetch_batch(
     report
 }
 
-// Read one bounded cache at a time; retain only the counts.
-fn load_counts<'a>(
-    store: &'a Store,
-    urls: impl IntoIterator<Item = &'a Url>,
-) -> impl Iterator<Item = (Url, usize)> {
-    urls.into_iter().filter_map(move |url| {
-        store
-            .load_cache(url)
-            .ok()
-            .map(|cache| (url.clone(), cache.new_count()))
-    })
+const GROUP_LABELS: [[&str; 2]; 2] = [["▼ Feeds", "▶ Feeds"], ["▼ YouTube", "▶ YouTube"]];
+
+fn group_index(url: &Url) -> usize {
+    usize::from(crate::feed::youtube_channel_id(url).is_some())
 }
 
-fn set_count(counts: &mut HashMap<Url, usize>, url: &Url, count: usize) -> bool {
-    if let Some(value) = counts.get_mut(url) {
-        std::mem::replace(value, count) != count
-    } else {
-        counts.insert(url.clone(), count);
+#[derive(Default)]
+struct NewCounts {
+    by_feed: HashMap<Url, usize>,
+    totals: [usize; 2],
+}
+
+impl NewCounts {
+    // Read one bounded cache at a time; retain only the counts.
+    fn load<'a>(&mut self, store: &Store, urls: impl Iterator<Item = &'a Url>) {
+        for url in urls {
+            if let Ok(cache) = store.load_cache(url) {
+                self.set(url, cache.new_count());
+            }
+        }
+    }
+
+    fn set(&mut self, url: &Url, count: usize) -> bool {
+        let old = if let Some(value) = self.by_feed.get_mut(url) {
+            if *value == count {
+                return false;
+            }
+            std::mem::replace(value, count)
+        } else {
+            self.by_feed.insert(url.clone(), count);
+            0
+        };
+        // Each feed contributes once, bounded by MAX_FEEDS * MAX_ARTICLES.
+        let total = &mut self.totals[group_index(url)];
+        *total = *total - old + count;
         true
+    }
+
+    fn clear(&mut self) {
+        self.by_feed.clear();
+        self.totals = [0; 2];
+    }
+
+    fn remove(&mut self, url: &Url) {
+        if let Some(count) = self.by_feed.remove(url) {
+            self.totals[group_index(url)] -= count;
+        }
+    }
+
+    fn retain(&mut self, subscribed: &HashSet<&Url>) {
+        self.by_feed.retain(|url, count| {
+            let keep = subscribed.contains(url);
+            if !keep {
+                self.totals[group_index(url)] -= *count;
+            }
+            keep
+        });
     }
 }
 
@@ -205,7 +243,8 @@ struct Reader<P = EventLoopProxy<Notification>> {
     store: Store,
     subscriptions: Vec<Subscription>,
     subscription_rows: Vec<SubscriptionRow>,
-    new_counts: HashMap<Url, usize>,
+    collapsed: [bool; 2],
+    new_counts: NewCounts,
     cache: CachedFeed,
     cache_error: Option<CacheError>,
     cache_stamp: Option<store::CacheStamp>,
@@ -225,20 +264,8 @@ struct Reader<P = EventLoopProxy<Notification>> {
 
 #[derive(Clone, Copy)]
 enum SubscriptionRow {
-    Heading(&'static str),
+    Heading(usize),
     Feed(usize),
-}
-
-fn subscription_rows(feeds: &[Subscription]) -> Vec<SubscriptionRow> {
-    let mut rows = Vec::with_capacity(feeds.len() + 2);
-    for (youtube, heading) in [(false, "Feeds"), (true, "YouTube")] {
-        rows.push(SubscriptionRow::Heading(heading));
-        rows.extend(feeds.iter().enumerate().filter_map(|(index, feed)| {
-            (crate::feed::youtube_channel_id(&feed.url).is_some() == youtube)
-                .then_some(SubscriptionRow::Feed(index))
-        }));
-    }
-    rows
 }
 
 impl<P> Reader<P> {
@@ -250,12 +277,14 @@ impl<P> Reader<P> {
         client: Option<Client>,
         status: Option<String>,
     ) -> Self {
+        let mut new_counts = NewCounts::default();
+        new_counts.load(&store, subscriptions.iter().skip(1).map(|feed| &feed.url));
         let mut reader = Self {
             ctx,
             proxy,
-            subscription_rows: subscription_rows(&subscriptions),
-            new_counts: load_counts(&store, subscriptions.iter().skip(1).map(|feed| &feed.url))
-                .collect(),
+            subscription_rows: Vec::with_capacity(subscriptions.len() + 2),
+            collapsed: [false; 2],
+            new_counts,
             store,
             subscriptions,
             cache: CachedFeed::default(),
@@ -274,10 +303,33 @@ impl<P> Reader<P> {
             status,
             client,
         };
+        reader.rebuild_rows();
         if !reader.subscriptions.is_empty() {
             reader.select_feed(0);
         }
         reader
+    }
+
+    fn rebuild_rows(&mut self) {
+        let rows = &mut self.subscription_rows;
+        rows.clear();
+        for (group, hidden) in self.collapsed.into_iter().enumerate() {
+            rows.push(SubscriptionRow::Heading(group));
+            if hidden {
+                continue;
+            }
+            for (index, feed) in self.subscriptions.iter().enumerate() {
+                if group_index(&feed.url) == group {
+                    rows.push(SubscriptionRow::Feed(index));
+                }
+            }
+        }
+    }
+
+    fn toggle_group(&mut self, group: usize) {
+        self.collapsed[group] = !self.collapsed[group];
+        self.rebuild_rows();
+        self.ctx.request_repaint();
     }
 
     fn select_feed(&mut self, index: usize) {
@@ -297,7 +349,7 @@ impl<P> Reader<P> {
         self.cache = match selection {
             Ok((cache, stamp)) => {
                 self.cache_stamp = stamp;
-                set_count(&mut self.new_counts, url, cache.new_count());
+                self.new_counts.set(url, cache.new_count());
                 cache
             }
             Err(error) => {
@@ -321,9 +373,9 @@ impl<P> Reader<P> {
         let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
         self.fetch_problems
             .retain(|url, _| subscribed.contains(url));
-        self.new_counts.retain(|url, _| subscribed.contains(url));
-        self.subscription_rows = subscription_rows(&feeds);
+        self.new_counts.retain(&subscribed);
         self.subscriptions = feeds;
+        self.rebuild_rows();
     }
 
     // Only reload the selection that is current at completion. A user can
@@ -334,15 +386,13 @@ impl<P> Reader<P> {
         }
         if evictions.rebuild {
             self.new_counts.clear();
-            self.new_counts.extend(load_counts(
-                &self.store,
-                self.subscriptions.iter().map(|s| &s.url),
-            ));
+            self.new_counts
+                .load(&self.store, self.subscriptions.iter().map(|s| &s.url));
             reload = true;
         } else if !evictions.files.is_empty() {
             for (index, sub) in self.subscriptions.iter().enumerate() {
                 if evictions.files.contains(&self.store.article_path(&sub.url)) {
-                    set_count(&mut self.new_counts, &sub.url, 0);
+                    self.new_counts.set(&sub.url, 0);
                     reload |= self.selected_feed == Some(index);
                 }
             }
@@ -367,7 +417,7 @@ impl<P> Reader<P> {
         if let Some(index) = self.selected_feed {
             let url = &self.subscriptions[index].url;
             let count = self.cache.new_count();
-            if set_count(&mut self.new_counts, url, count) {
+            if self.new_counts.set(url, count) {
                 self.ctx.request_repaint();
             }
         }
@@ -379,9 +429,8 @@ impl<P> Reader<P> {
         ensure!(
             !self.subscriptions.iter().any(|feed| {
                 feed.url == url
-                    || channel.is_some_and(|id| {
-                        crate::feed::youtube_channel_id(&feed.url) == Some(id)
-                    })
+                    || channel
+                        .is_some_and(|id| crate::feed::youtube_channel_id(&feed.url) == Some(id))
             }),
             "Already subscribed to this feed"
         );
@@ -629,7 +678,7 @@ impl<P> Reader<P> {
                 .skip(before)
                 .filter(|(index, _)| self.selected_feed != Some(*index))
                 .map(|(_, sub)| &sub.url);
-            self.new_counts.extend(load_counts(&self.store, added_urls));
+            self.new_counts.load(&self.store, added_urls);
         }
         Ok(added)
     }
@@ -704,7 +753,7 @@ impl<P> Reader<P> {
         for (index, url, outcome) in outcomes {
             match outcome {
                 Ok(SavedFeed { title, new_count }) => {
-                    set_count(&mut self.new_counts, &url, new_count);
+                    self.new_counts.set(&url, new_count);
                     reload |= self
                         .selected_feed
                         .is_some_and(|i| self.subscriptions[i].url == url);
@@ -1005,17 +1054,21 @@ impl Reader {
                 }
                 ui.separator();
                 let mut selection = None;
+                let mut toggle = None;
                 ScrollArea::vertical()
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
                     .show_rows(ui, 24.0, self.subscription_rows.len(), |ui, rows| {
                         for position in rows {
                             let index = match self.subscription_rows[position] {
-                                SubscriptionRow::Heading(heading) => {
-                                    ui.add_sized(
-                                        [ui.available_width(), 24.0],
-                                        Label::new(RichText::new(heading).strong()),
-                                    );
+                                SubscriptionRow::Heading(group) => {
+                                    let title = GROUP_LABELS[group][usize::from(self.collapsed[group])];
+                                    let count = self.new_counts.totals[group];
+                                    let button = egui::Button::new(RichText::new(title).strong())
+                                        .right_text(format!("{count} new"));
+                                    if ui.add_sized([ui.available_width(), 24.0], button).clicked() {
+                                        toggle = Some(group);
+                                    }
                                     continue;
                                 }
                                 SubscriptionRow::Feed(index) => index,
@@ -1026,11 +1079,15 @@ impl Reader {
                             } else {
                                 &feed.title
                             };
-                            let label = match self.new_counts.get(&feed.url) {
-                                Some(&count) if count > 0 => format!("{count} new · {title}"),
-                                _ => title.to_owned(),
-                            };
-                            if row(ui, &label, Some(index) == self.selected_feed)
+                            let selected = Some(index) == self.selected_feed;
+                            let mut button = egui::Button::selectable(selected, title)
+                                .wrap_mode(TextWrapMode::Truncate);
+                            if let Some(&count) = self.new_counts.by_feed.get(&feed.url)
+                                && count > 0
+                            {
+                                button = button.right_text(format!("{count} new"));
+                            }
+                            if ui.add_sized([ui.available_width(), 24.0], button)
                                 .on_hover_text(feed.url.as_str())
                                 .clicked()
                             {
@@ -1038,6 +1095,9 @@ impl Reader {
                             }
                         }
                     });
+                if let Some(group) = toggle {
+                    self.toggle_group(group);
+                }
                 if let Some(index) = selection {
                     self.select_feed(index);
                 }
@@ -1518,10 +1578,13 @@ mod tests {
                 );
             }
         }
-        assert_eq!(reader.new_counts.len(), counts.len());
+        assert_eq!(reader.new_counts.by_feed.len(), counts.len());
+        let mut totals = [0; 2];
         for (url, count) in counts {
-            assert_eq!(reader.new_counts.get(url), Some(&count), "{url}");
+            totals[group_index(url)] += count;
+            assert_eq!(reader.new_counts.by_feed.get(url), Some(&count), "{url}");
         }
+        assert_eq!(reader.new_counts.totals, totals);
         Ok(())
     }
 
@@ -1536,6 +1599,48 @@ mod tests {
             &AtomicBool::new(false),
             |i, _| Ok(feed(i)),
         )
+    }
+
+    #[test]
+    fn collapsed_groups_keep_totals_and_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let mut feeds = subscriptions()?;
+        for suffix in ["uv", "wx"] {
+            let mut channel = feeds[0].clone();
+            channel.url = store::feed_url(&format!(
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrst{suffix}"
+            ))?;
+            feeds.push(channel);
+        }
+        reader.merge(feeds)?;
+        let report = batch(&reader, FetchTarget::All, |i| {
+            issue(if i < 2 { &[1] } else { &[1, 2] }, 0)
+        });
+        reader.finish_fetch(report);
+        assert_eq!(reader.new_counts.totals, [2, 4]);
+        reader.selected_article = Some(0);
+        reader.toggle_group(0);
+        reader.toggle_group(1);
+        assert!(matches!(
+            reader.subscription_rows.as_slice(),
+            [SubscriptionRow::Heading(0), SubscriptionRow::Heading(1)]
+        ));
+        assert_eq!(reader.selected_feed, Some(0));
+        assert_eq!(reader.selected_article, Some(0));
+        reader.mark_read(0, true)?;
+        assert_eq!(reader.new_counts.totals, [1, 4]);
+        reader.toggle_group(1);
+        assert!(matches!(
+            reader.subscription_rows.as_slice(),
+            [
+                SubscriptionRow::Heading(0),
+                SubscriptionRow::Heading(1),
+                SubscriptionRow::Feed(2),
+                SubscriptionRow::Feed(3)
+            ]
+        ));
+        check_counts(&reader)
     }
 
     #[test]
@@ -1577,10 +1682,10 @@ mod tests {
         check_counts(&reader)?;
         reader.undo_deletion()?;
         check_counts(&reader)?;
-        let expected = reader.new_counts.clone();
+        let expected = reader.new_counts.by_feed.clone();
         drop(reader);
         let reader = start(root.path())?;
-        assert_eq!(reader.new_counts, expected);
+        assert_eq!(reader.new_counts.by_feed, expected);
         check_counts(&reader)
     }
 
@@ -1685,8 +1790,8 @@ mod tests {
         });
         assert!(report.outcomes.iter().all(|(_, _, result)| result.is_ok()));
         reader.finish_fetch(report);
-        assert_eq!(reader.new_counts[&reader.subscriptions[0].url], 0);
-        assert_eq!(reader.new_counts[&reader.subscriptions[1].url], 1);
+        assert_eq!(reader.new_counts.by_feed[&reader.subscriptions[0].url], 0);
+        assert_eq!(reader.new_counts.by_feed[&reader.subscriptions[1].url], 1);
         check_counts(&reader)
     }
 
@@ -1748,7 +1853,7 @@ mod tests {
         reader.new_url = url.to_string();
         reader.add()?;
         assert!(reader.cache_error.is_some());
-        assert!(!reader.new_counts.contains_key(&url));
+        assert!(!reader.new_counts.by_feed.contains_key(&url));
         reader.remove(0)?;
         assert!(reader.store.subscriptions(None)?.is_empty());
         assert!(reader.selected_feed.is_none());
@@ -1767,11 +1872,11 @@ mod tests {
         reader.confirming_reset = true;
         reader.finish_reset(true)?;
         assert!(!path.try_exists()?);
-        assert_eq!(reader.new_counts[&url], 0);
+        assert_eq!(reader.new_counts.by_feed[&url], 0);
         populate(&reader, &url)?;
         drop(reader);
         let reader = start(root.path())?;
-        assert_eq!(reader.new_counts[&url], 1);
+        assert_eq!(reader.new_counts.by_feed[&url], 1);
         assert_eq!(reader.cache.articles.len(), 1);
         Ok(())
     }
@@ -1790,7 +1895,7 @@ mod tests {
         fs::write(&path, b"{")?;
         assert!(reader.delete_articles(&BTreeSet::from([0])).is_err());
         assert!(reader.undo.is_empty());
-        assert!(!reader.new_counts.contains_key(&url));
+        assert!(!reader.new_counts.by_feed.contains_key(&url));
         assert!(reader.cache_error.is_some());
         assert_eq!(fs::read(path)?, b"{");
         Ok(())
@@ -1814,7 +1919,7 @@ mod tests {
         assert_eq!(fs::read(&path)?, original);
         assert_eq!(reader.selected_feed, Some(0));
         assert!(reader.undo.is_empty());
-        assert_eq!(reader.new_counts[&url], 1);
+        assert_eq!(reader.new_counts.by_feed[&url], 1);
         fs::remove_dir(&list)?;
         fs::rename(&hold, &list)?;
         reader.remove(0)?;
@@ -1825,11 +1930,11 @@ mod tests {
         assert!(!path.try_exists()?);
         assert_eq!(reader.undo.len(), 1);
         assert!(reader.subscriptions.is_empty());
-        assert!(reader.new_counts.is_empty());
+        assert!(reader.new_counts.by_feed.is_empty());
         fs::remove_dir(&list)?;
         fs::rename(&hold, &list)?;
         reader.undo_deletion()?;
-        assert_eq!(reader.new_counts[&url], 1);
+        assert_eq!(reader.new_counts.by_feed[&url], 1);
         assert_eq!(reader.store.subscriptions(None)?, reader.subscriptions);
         assert_eq!(reader.cache.articles.len(), 1);
         Ok(())
@@ -1851,12 +1956,12 @@ mod tests {
         assert!(reader.store.subscriptions(None)?.is_empty());
         assert_eq!(fs::read(&path)?, original);
         reader.undo_deletion()?;
-        assert_eq!(reader.new_counts[&url], 1);
+        assert_eq!(reader.new_counts.by_feed[&url], 1);
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
         reader.select_feed(0);
         assert!(matches!(reader.cache_error, Some(CacheError::Permission)));
-        assert!(!reader.new_counts.contains_key(&url));
+        assert!(!reader.new_counts.by_feed.contains_key(&url));
         assert!(populate(&reader, &url).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         fs::write(&path, b"{")?;
