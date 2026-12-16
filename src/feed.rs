@@ -36,6 +36,8 @@ pub struct Article {
     pub date: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_is_preview: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_id: Option<String>,
 }
 
@@ -60,6 +62,15 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 impl Article {
+    pub fn profile_title_is_preview(&mut self) -> bool {
+        // Older caches lack the source flag. Compare once, using the same
+        // whitespace normalization and byte limit as the list preview.
+        !self.text.is_empty()
+            && *self.title_is_preview.get_or_insert_with(|| {
+                self.title == self.text || self.title == clean_title(&self.text)
+            })
+    }
+
     /// Build a link only from a validated YouTube ID, never a feed-supplied URL.
     pub fn video_url(&self) -> Option<String> {
         let id = self.video_id.as_deref().filter(|id| valid_video_id(id))?;
@@ -419,6 +430,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
     }
     let title = parsed.title.as_ref().map(feed_title).unwrap_or_default();
     let youtube = channel.is_some();
+    let profile = is_profile_feed(url);
     let had_entries = !parsed.entries.is_empty();
     let mut valid_youtube_entry = false;
     let articles: Vec<_> = parsed
@@ -477,6 +489,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
                     })
                     .unwrap_or_default()
             };
+            let title_is_preview = profile.then_some(title.is_empty() && !text.is_empty());
             let title = if title.is_empty() {
                 let preview = clean_title(&text);
                 if preview.is_empty() {
@@ -496,6 +509,7 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
                 title,
                 date,
                 text,
+                title_is_preview,
                 video_id,
             };
             if article.id.is_empty() {
@@ -553,6 +567,22 @@ fn local_ip(address: IpAddr) -> bool {
     }
 }
 
+fn profile_path(path: &str) -> bool {
+    path.strip_prefix("/@").is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+pub fn is_profile_feed(url: &Url) -> bool {
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    !youtube_host(url)
+        && url.query().is_none()
+        && profile_path(path.strip_suffix(".rss").unwrap_or(path))
+}
+
 pub fn profile_feed_url(mut url: Url) -> Result<Url> {
     if let Some(channel) = youtube_channel_id(&url) {
         return crate::store::feed_url(&format!(
@@ -565,14 +595,7 @@ pub fn profile_feed_url(mut url: Url) -> Result<Url> {
         return Ok(url);
     }
     let path = url.path().strip_suffix('/').unwrap_or(url.path());
-    if url.query().is_some()
-        || !path.strip_prefix("/@").is_some_and(|name| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        })
-    {
+    if url.query().is_some() || !profile_path(path) {
         return Ok(url);
     }
     url.set_path(&format!("{path}.rss"));
@@ -925,6 +948,33 @@ mod tests {
         let local = Url::parse("http://localhost:9000/feed")?;
         assert_eq!(initial_fetch_url(&local, false)?, local);
         assert!(http_permitted(&local, &local, true, false));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_previews_keep_list_text_and_distinguish_supplied_titles() -> Result<()> {
+        let url = Url::parse("https://example.org/@writer.rss")?;
+        let mut feed = parse(
+            br#"<rss version="2.0"><channel><title>Posts</title>
+            <item><description>Post text</description></item>
+            <item><title>Headline</title><description>Headline</description></item>
+            </channel></rss>"#,
+            &url,
+        )?;
+        let post = &mut feed.articles[0];
+        assert_eq!(post.title, "Post text");
+        assert!(post.profile_title_is_preview());
+        assert_eq!(post.text, "Post text");
+        assert!(!feed.articles[1].profile_title_is_preview());
+
+        let mut old: Article =
+            serde_json::from_str(r#"{"title":"Two lines","text":"Two\nlines"}"#)?;
+        let id = old.fingerprint();
+        assert!(old.profile_title_is_preview());
+        assert_eq!(old.fingerprint(), id);
+        assert!(!is_profile_feed(&Url::parse(
+            "https://example.org/news.rss"
+        )?));
         Ok(())
     }
 

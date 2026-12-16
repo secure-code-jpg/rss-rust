@@ -1253,6 +1253,7 @@ mod tests {
                     title: "Older article".to_owned(),
                     date: None,
                     text: "Cached text".to_owned(),
+                    title_is_preview: None,
                     video_id: None,
                 }],
             },
@@ -1675,6 +1676,7 @@ mod tests {
                     title: number.to_string(),
                     date: None,
                     text: String::new(),
+                    title_is_preview: None,
                     video_id: None,
                 })
                 .collect(),
@@ -1757,6 +1759,7 @@ mod tests {
             title: "Headline".to_owned(),
             date: None,
             text: "Text".to_owned(),
+            title_is_preview: None,
             video_id: None,
         };
         let incoming = |ids: &[&str]| Feed {
@@ -1801,6 +1804,7 @@ mod tests {
             title: "Remove this headline".to_owned(),
             date: None,
             text: "Remove this article transcript".to_owned(),
+            title_is_preview: None,
             video_id: None,
         };
         let incoming = || Feed {

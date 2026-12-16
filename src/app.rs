@@ -1233,17 +1233,22 @@ impl Reader {
             }
             ui.separator();
             if let Some(index) = self.selected_article {
-                let article = &self.cache.articles[index];
+                let profile = crate::feed::is_profile_feed(&self.subscriptions[feed_index].url);
+                let article = &mut self.cache.articles[index];
+                let preview = profile && article.profile_title_is_preview();
                 ScrollArea::vertical()
                     .id_salt(("article", feed_index, index))
                     .show(ui, |ui| {
-                        ui.add(
-                            Label::new(RichText::new(&article.title).size(21.0).strong()).wrap(),
-                        );
+                        if !preview {
+                            let title = RichText::new(&article.title).size(21.0).strong();
+                            ui.add(Label::new(title).wrap());
+                        }
                         if let Some(date) = &article.date {
                             ui.weak(date);
                         }
-                        ui.add_space(8.0);
+                        if !preview || article.date.is_some() {
+                            ui.add_space(8.0);
+                        }
                         if youtube {
                             if let Some(link) = article.video_url() {
                                 if ui.button("Copy video link").clicked() {
@@ -1256,7 +1261,11 @@ impl Reader {
                         } else if article.text.is_empty() {
                             ui.weak("This feed supplied no article text.");
                         } else {
-                            ui.add(Label::new(&article.text).wrap().selectable(true));
+                            let mut text = RichText::new(&article.text);
+                            if profile {
+                                text = text.size(19.0);
+                            }
+                            ui.add(Label::new(text).wrap().selectable(true));
                         }
                     });
             } else {
@@ -1573,6 +1582,7 @@ mod tests {
                     title: "News".to_owned(),
                     date: None,
                     text: String::new(),
+                    title_is_preview: None,
                     video_id: None,
                 }],
             },
@@ -1589,6 +1599,7 @@ mod tests {
                     title: format!("Article {id}"),
                     date: None,
                     text: "a".repeat(bytes),
+                    title_is_preview: None,
                     video_id: None,
                 })
                 .collect(),

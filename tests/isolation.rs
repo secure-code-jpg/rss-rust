@@ -159,6 +159,7 @@ fn isolated_worker_fetches_a_gzip_profile_feed_and_ignores_media() -> Result<()>
         "{response}"
     );
     assert_eq!(response["Feed"]["articles"][0]["title"], "Text only");
+    assert_eq!(response["Feed"]["articles"][0]["title_is_preview"], true);
     ensure!(worker.wait()?.success());
     let listener = server.join().unwrap()?;
     assert_eq!(
