@@ -1767,10 +1767,16 @@ mod tests {
             articles: ids.iter().map(|id| article(id)).collect(),
         };
         assert_eq!(store.load_cache(&url)?.new_count(), 0);
-        store.cache_writer()?.save_feed(&url, incoming(&["1", "2"]))?;
+        store
+            .cache_writer()?
+            .save_feed(&url, incoming(&["1", "2"]))?;
         let mut cache = store.load_cache(&url)?;
         assert_eq!(cache.new_count(), 2);
-        assert!(cache.mark_read(0, true, |_| anyhow::bail!("Saving failed")).is_err());
+        assert!(
+            cache
+                .mark_read(0, true, |_| anyhow::bail!("Saving failed"))
+                .is_err()
+        );
         assert_eq!(cache.new_count(), 2);
         cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
         assert_eq!(store.load_cache(&url)?.new_count(), 1);
@@ -1782,9 +1788,13 @@ mod tests {
         cache.restore(&deleted);
         store.save_cache(&url, &cache)?;
         assert_eq!(store.load_cache(&url)?.new_count(), 1);
-        store.cache_writer()?.save_feed(&url, incoming(&["1", "2", "3"]))?;
+        store
+            .cache_writer()?
+            .save_feed(&url, incoming(&["1", "2", "3"]))?;
         assert_eq!(store.load_cache(&url)?.new_count(), 1);
-        store.cache_writer()?.save_feed(&url, incoming(&["1", "2", "3"]))?;
+        store
+            .cache_writer()?
+            .save_feed(&url, incoming(&["1", "2", "3"]))?;
         assert_eq!(store.load_cache(&url)?.new_count(), 0);
         Ok(())
     }

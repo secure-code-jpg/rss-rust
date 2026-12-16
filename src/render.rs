@@ -10,12 +10,15 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn update_textures(&mut self, delta: &TexturesDelta) {
-        for (id, changes) in &delta.set {
+    pub fn update_textures(
+        &mut self,
+        mut delta: TexturesDelta,
+    ) -> impl Iterator<Item = TextureId> + use<> {
+        for (id, changes) in delta.set.drain() {
             for change in changes {
-                let ImageData::Color(image) = &change.image;
+                let ImageData::Color(image) = change.image;
                 if let Some([x, y]) = change.pos {
-                    if let Some(texture) = self.textures.get_mut(id) {
+                    if let Some(texture) = self.textures.get_mut(&id) {
                         let texture = Arc::make_mut(texture);
                         let [width, height] = image.resolution();
                         let stride = texture.resolution()[0];
@@ -29,15 +32,16 @@ impl Painter {
                         }
                     }
                 } else {
-                    self.textures.insert(*id, image.clone());
+                    self.textures.insert(id, image);
                 }
             }
         }
+        std::mem::take(&mut delta.free).into_iter()
     }
 
-    pub fn free_textures(&mut self, delta: &TexturesDelta) {
-        for id in &delta.free {
-            self.textures.remove(id);
+    pub fn free_textures(&mut self, ids: impl Iterator<Item = TextureId>) {
+        for id in ids {
+            self.textures.remove(&id);
         }
     }
 

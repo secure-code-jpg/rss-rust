@@ -1101,6 +1101,7 @@ impl Reader {
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
                     .show_rows(ui, height, self.subscription_rows.len(), |ui, rows| {
+                        let row_size = egui::vec2(ui.available_width(), height);
                         for position in rows {
                             let index = match self.subscription_rows[position] {
                                 SubscriptionRow::Heading(group) => {
@@ -1109,7 +1110,7 @@ impl Reader {
                                     let title = RichText::new(title).size(size).strong();
                                     let total = RichText::new(format!("{count} new")).size(size);
                                     let button = egui::Button::new(title).right_text(total);
-                                    if ui.add_sized([ui.available_width(), height], button).clicked() {
+                                    if ui.add(button.min_size(row_size)).clicked() {
                                         toggle = Some(group);
                                     }
                                     continue;
@@ -1133,12 +1134,14 @@ impl Reader {
                             }
                             let response = ui.horizontal(|ui| {
                                 ui.add_space(size);
-                                ui.add_sized([ui.available_width(), height], button)
+                                ui.add(button.min_size(egui::vec2(ui.available_width(), height)))
                             }).inner;
-                            if response.on_hover_text(feed.url.as_str())
-                                .clicked()
-                            {
+                            if response.clicked() {
                                 selection = Some(index);
+                            }
+                            // on_hover_text owns the URL even when the tooltip is hidden.
+                            if response.hovered() || response.ctx.has_accesskit_node(response.id) {
+                                response.on_hover_text(feed.url.as_str());
                             }
                         }
                     });
@@ -1199,28 +1202,29 @@ impl Reader {
                 .auto_shrink([false, true])
                 .show_rows(ui, 24.0, self.cache.articles.len(), |ui, rows| {
                     for index in rows {
-                        ui.add_enabled_ui(!self.busy, |ui| {
-                            let article = &self.cache.articles[index];
-                            let state = match self.cache.status(index) {
-                                Status::New => "New",
-                                Status::Unread => "Unread",
-                                Status::Read => "Read",
-                            };
-                            let label = format!("{state} · {}", article.title);
-                            let selected = self.bulk_selection.as_ref().map_or_else(
-                                || Some(index) == self.selected_article,
-                                |indices| indices.contains(&index),
-                            );
-                            if row(ui, &label, selected).clicked() {
-                                if let Some(indices) = self.bulk_selection.as_mut() {
-                                    if !indices.remove(&index) {
-                                        indices.insert(index);
-                                    }
-                                } else {
-                                    opened = Some(index);
+                        let article = &self.cache.articles[index];
+                        let state = match self.cache.status(index) {
+                            Status::New => "New",
+                            Status::Unread => "Unread",
+                            Status::Read => "Read",
+                        };
+                        let label = [state, " · ", &article.title].concat();
+                        let selected = self.bulk_selection.as_ref().map_or_else(
+                            || Some(index) == self.selected_article,
+                            |indices| indices.contains(&index),
+                        );
+                        let button = egui::Button::selectable(selected, label)
+                            .wrap_mode(TextWrapMode::Truncate)
+                            .min_size(egui::vec2(ui.available_width(), 24.0));
+                        if ui.add_enabled(!self.busy, button).clicked() {
+                            if let Some(indices) = self.bulk_selection.as_mut() {
+                                if !indices.remove(&index) {
+                                    indices.insert(index);
                                 }
+                            } else {
+                                opened = Some(index);
                             }
-                        });
+                        }
                     }
                 });
             if let Some(index) = opened {
@@ -1382,13 +1386,6 @@ impl Reader {
     }
 }
 
-fn row(ui: &mut egui::Ui, title: &str, selected: bool) -> egui::Response {
-    ui.add_sized(
-        [ui.available_width(), 24.0],
-        egui::Button::selectable(selected, title).wrap_mode(TextWrapMode::Truncate),
-    )
-}
-
 struct Display {
     window: Arc<Window>,
     input: egui_winit::State,
@@ -1449,7 +1446,7 @@ impl Display {
             event_loop,
             output.platform_output,
         );
-        self.painter.update_textures(&output.textures_delta);
+        let retired = self.painter.update_textures(output.textures_delta);
         let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
         self.surface
             .resize(width, height)
@@ -1473,7 +1470,7 @@ impl Display {
         buffer
             .present()
             .map_err(|error| anyhow::anyhow!("Presenting Wayland buffer: {error}"))?;
-        self.painter.free_textures(&output.textures_delta);
+        self.painter.free_textures(retired);
         Ok(())
     }
 }
@@ -1698,6 +1695,11 @@ mod tests {
         assert_eq!(reader.selected_feed, Some(0));
         assert_eq!(reader.selected_article, Some(0));
         reader.mark_read(0, true)?;
+        assert_eq!(reader.new_counts.totals, [1, 4]);
+        reader.select_feed(2);
+        reader.delete_articles(&BTreeSet::from([0]))?;
+        assert_eq!(reader.new_counts.totals, [1, 3]);
+        reader.undo_deletion()?;
         assert_eq!(reader.new_counts.totals, [1, 4]);
         reader.toggle_group(1);
         assert!(matches!(

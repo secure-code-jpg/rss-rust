@@ -400,7 +400,9 @@ pub fn new_subscription_url(url: Url) -> Result<Url> {
     if youtube_host(&url) && youtube_channel_id(&url).is_none() {
         let path = url.path();
         let playlist = path == "/feeds/videos.xml"
-            && url.query().is_some_and(|query| query.starts_with("playlist_id="));
+            && url
+                .query()
+                .is_some_and(|query| query.starts_with("playlist_id="));
         ensure!(
             playlist,
             "Use a YouTube channel ID URL or its Atom feed (handles are not resolved)"
@@ -1026,9 +1028,8 @@ mod tests {
             "https://youtube.com.example.org/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
         )?;
         assert!(youtube_channel_id(&other).is_none());
-        let legacy = Url::parse(
-            "http://youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
-        )?;
+        let legacy =
+            Url::parse("http://youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv")?;
         assert_eq!(youtube_channel_id(&legacy), youtube_channel_id(&expected));
         assert!(!public_http_candidate(&legacy));
         assert_eq!(initial_fetch_url(&legacy, true)?, expected);
@@ -1123,10 +1124,7 @@ mod tests {
             article.video_url().as_deref(),
             Some("https://www.youtube.com/watch?v=AbCdEf_12-3")
         );
-        assert_eq!(
-            article.id,
-            article_hash(&["entry", "yt:video:AbCdEf_12-3"])
-        );
+        assert_eq!(article.id, article_hash(&["entry", "yt:video:AbCdEf_12-3"]));
         let full_id = std::str::from_utf8(bytes)?.replace(
             "yt:channel:abcdefghijklmnopqrstuv",
             "yt:channel:UCabcdefghijklmnopqrstuv",
@@ -1154,9 +1152,8 @@ mod tests {
 
     #[test]
     fn old_article_cache_has_no_video_link() -> Result<()> {
-        let article: Article = serde_json::from_str(
-            r#"{"title":"Old article","date":null,"text":"Text"}"#,
-        )?;
+        let article: Article =
+            serde_json::from_str(r#"{"title":"Old article","date":null,"text":"Text"}"#)?;
         assert!(article.video_id.is_none());
         assert!(article.video_url().is_none());
         assert!(!serde_json::to_string(&article)?.contains("video_id"));
