@@ -17,7 +17,7 @@ use winit::window::{Theme, Window, WindowId};
 
 use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::render::Painter;
-use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
+use crate::store::{self, CacheError, RemovedCache, SidebarSize, Store, Subscription};
 use crate::worker::Client;
 
 const MAX_UNDO: usize = 5;
@@ -244,6 +244,7 @@ struct Reader<P = EventLoopProxy<Notification>> {
     subscriptions: Vec<Subscription>,
     subscription_rows: Vec<SubscriptionRow>,
     collapsed: [bool; 2],
+    sidebar_size: SidebarSize,
     new_counts: NewCounts,
     cache: CachedFeed,
     cache_error: Option<CacheError>,
@@ -277,6 +278,11 @@ impl<P> Reader<P> {
         client: Option<Client>,
         status: Option<String>,
     ) -> Self {
+        let mut status = status;
+        let sidebar_size = store.sidebar_size().unwrap_or_else(|error| {
+            status.get_or_insert_with(|| format!("Could not load sidebar size · {error:#}"));
+            SidebarSize::default()
+        });
         let mut new_counts = NewCounts::default();
         new_counts.load(&store, subscriptions.iter().skip(1).map(|feed| &feed.url));
         let mut reader = Self {
@@ -284,6 +290,7 @@ impl<P> Reader<P> {
             proxy,
             subscription_rows: Vec::with_capacity(subscriptions.len() + 2),
             collapsed: [false; 2],
+            sidebar_size,
             new_counts,
             store,
             subscriptions,
@@ -308,6 +315,37 @@ impl<P> Reader<P> {
             reader.select_feed(0);
         }
         reader
+    }
+
+    fn sidebar_size_control(&mut self, ui: &mut egui::Ui) -> f32 {
+        use SidebarSize::{Large, Normal, Small};
+        let label = |size| match size {
+            Small => "Small",
+            Normal => "Normal",
+            Large => "Large",
+        };
+        let previous = self.sidebar_size;
+        ui.horizontal(|ui| {
+            ui.label("Text size");
+            egui::ComboBox::from_id_salt("sidebar-size")
+                .width(82.0)
+                .selected_text(label(previous))
+                .show_ui(ui, |ui| {
+                    for size in [Small, Normal, Large] {
+                        ui.selectable_value(&mut self.sidebar_size, size, label(size));
+                    }
+                });
+        });
+        if self.sidebar_size != previous
+            && let Err(error) = self.store.save_sidebar_size(self.sidebar_size)
+        {
+            self.status = Some(format!("Could not save sidebar size · {error:#}"));
+        }
+        match self.sidebar_size {
+            Small => 13.0,
+            Normal => 15.0,
+            Large => 19.0,
+        }
     }
 
     fn rebuild_rows(&mut self) {
@@ -1007,7 +1045,7 @@ impl Reader {
 
         egui::Panel::left("feeds")
             .default_size(218.0)
-            .size_range(156.0..=340.0)
+            .size_range(192.0..=340.0)
             .resizable(true)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
@@ -1052,21 +1090,26 @@ impl Reader {
                         }
                     }
                 }
+                let size = self.sidebar_size_control(ui);
+                let font = egui::FontId::proportional(size);
+                let line = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
+                let height = (line.ceil() + 8.0).max(ui.spacing().interact_size.y);
                 ui.separator();
                 let mut selection = None;
                 let mut toggle = None;
                 ScrollArea::vertical()
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, self.subscription_rows.len(), |ui, rows| {
+                    .show_rows(ui, height, self.subscription_rows.len(), |ui, rows| {
                         for position in rows {
                             let index = match self.subscription_rows[position] {
                                 SubscriptionRow::Heading(group) => {
                                     let title = GROUP_LABELS[group][usize::from(self.collapsed[group])];
                                     let count = self.new_counts.totals[group];
-                                    let button = egui::Button::new(RichText::new(title).strong())
-                                        .right_text(format!("{count} new"));
-                                    if ui.add_sized([ui.available_width(), 24.0], button).clicked() {
+                                    let title = RichText::new(title).size(size).strong();
+                                    let total = RichText::new(format!("{count} new")).size(size);
+                                    let button = egui::Button::new(title).right_text(total);
+                                    if ui.add_sized([ui.available_width(), height], button).clicked() {
                                         toggle = Some(group);
                                     }
                                     continue;
@@ -1080,15 +1123,19 @@ impl Reader {
                                 &feed.title
                             };
                             let selected = Some(index) == self.selected_feed;
+                            let title = RichText::new(title).size(size);
                             let mut button = egui::Button::selectable(selected, title)
                                 .wrap_mode(TextWrapMode::Truncate);
                             if let Some(&count) = self.new_counts.by_feed.get(&feed.url)
                                 && count > 0
                             {
-                                button = button.right_text(format!("{count} new"));
+                                button = button.right_text(RichText::new(format!("{count} new")).size(size));
                             }
-                            if ui.add_sized([ui.available_width(), 24.0], button)
-                                .on_hover_text(feed.url.as_str())
+                            let response = ui.horizontal(|ui| {
+                                ui.add_space(size);
+                                ui.add_sized([ui.available_width(), height], button)
+                            }).inner;
+                            if response.on_hover_text(feed.url.as_str())
                                 .clicked()
                             {
                                 selection = Some(index);
@@ -1599,6 +1646,17 @@ mod tests {
             &AtomicBool::new(false),
             |i, _| Ok(feed(i)),
         )
+    }
+
+    #[test]
+    fn sidebar_size_survives_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let reader = start(root.path())?;
+        assert_eq!(reader.sidebar_size, SidebarSize::Normal);
+        reader.store.save_sidebar_size(SidebarSize::Large)?;
+        drop(reader);
+        assert_eq!(start(root.path())?.sidebar_size, SidebarSize::Large);
+        Ok(())
     }
 
     #[test]

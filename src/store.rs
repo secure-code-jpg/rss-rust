@@ -315,6 +315,14 @@ impl std::fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidebarSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
@@ -347,6 +355,33 @@ impl Store {
             directory,
             _lock: Arc::new(lock),
         })
+    }
+
+    pub fn sidebar_size(&self) -> Result<SidebarSize> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.directory.join("sidebar-size.json"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(SidebarSize::default());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= 32,
+            "Invalid sidebar size file"
+        );
+        Ok(serde_json::from_reader(file.take(32))?)
+    }
+
+    pub fn save_sidebar_size(&self, size: SidebarSize) -> Result<()> {
+        self.replace(&self.directory.join("sidebar-size.json"), |file| {
+            Ok(serde_json::to_writer(file, &size)?)
+        })?;
+        Ok(())
     }
 
     pub fn subscriptions(&self, client: Option<&mut Client>) -> Result<Vec<Subscription>> {
