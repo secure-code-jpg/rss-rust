@@ -220,3 +220,63 @@ fn isolated_youtube_parser_returns_only_validated_video_metadata() -> Result<()>
     ensure!(parser.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn offline_article_parser_handles_a_gzipped_page() -> Result<()> {
+    let mut parser = Command::new(BINARY)
+        .arg("--feed-parser")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = parser.stdout.take().context("missing output")?;
+    let mut input = parser.stdin.take().context("missing input")?;
+    assert_eq!(message(&mut output)?, "Ready");
+    let url = b"https://news.example/story";
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(b"<article><p>Only the article text should survive.</p></article>")?;
+    let body = encoder.finish()?;
+    let len = u32::try_from(3 + url.len() + body.len())?;
+    input.write_all(&len.to_be_bytes())?;
+    input.write_all(&[3])?; // HTML and gzip
+    input.write_all(&u16::try_from(url.len())?.to_be_bytes())?;
+    input.write_all(url)?;
+    input.write_all(&body)?;
+    drop(input);
+    let response = message(&mut output)?;
+    assert_eq!(
+        response["Article"]["text"],
+        "Only the article text should survive."
+    );
+    assert_eq!(response["Article"]["truncated"], false);
+    ensure!(parser.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn article_requests_cannot_use_feed_permissions() -> Result<()> {
+    let mut worker = Command::new(BINARY)
+        .arg("--fetch-supervisor")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = worker.stdout.take().context("missing output")?;
+    let mut input = worker.stdin.take().context("missing input")?;
+    assert_eq!(message(&mut output)?, "Ready");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("https://{}/story", listener.local_addr()?);
+    for kind in [8, 9, 12] {
+        input.write_all(&u32::try_from(1 + url.len())?.to_be_bytes())?;
+        input.write_all(&[kind])?;
+        input.write_all(url.as_bytes())?;
+        let response = message(&mut output)?;
+        assert!(response["Error"].is_string());
+    }
+    drop(input);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    ensure!(worker.wait()?.success());
+    Ok(())
+}

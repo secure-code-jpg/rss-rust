@@ -1220,6 +1220,7 @@ mod tests {
                     text: "Cached text".to_owned(),
                     title_is_preview: None,
                     video_id: None,
+                    article_url: None,
                 }],
             },
         )?;
@@ -1643,6 +1644,7 @@ mod tests {
                     text: String::new(),
                     title_is_preview: None,
                     video_id: None,
+                    article_url: None,
                 })
                 .collect(),
         }
@@ -1726,6 +1728,7 @@ mod tests {
             text: "Text".to_owned(),
             title_is_preview: None,
             video_id: None,
+            article_url: None,
         };
         let incoming = |ids: &[&str]| Feed {
             title: "Example".to_owned(),
@@ -1781,6 +1784,7 @@ mod tests {
             text: "Remove this article transcript".to_owned(),
             title_is_preview: None,
             video_id: None,
+            article_url: None,
         };
         let incoming = || Feed {
             title: "Example".to_owned(),
