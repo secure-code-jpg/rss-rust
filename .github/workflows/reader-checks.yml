@@ -31,8 +31,11 @@ jobs:
           timeout 5s target/debug/plain-rss || test $? = 124
       - name: Check reader sizes, article scrolling, keyboard zoom and navigation
         run: |
-          sudo apt-get install -y sway grim wtype wlrctl python3-pil tesseract-ocr
-          export WLR_HEADLESS_POINTERS=1 WLR_HEADLESS_KEYBOARDS=1 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_RUNTIME_DIR=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d)
+          sudo apt-get install -y sway grim python3-pil tesseract-ocr xvfb xdotool
+          export DISPLAY=:91
+          Xvfb :91 -screen 0 1600x1000x24 &
+          sleep 1
+          export WLR_BACKENDS=x11 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_RUNTIME_DIR=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d)
           echo 'default_border none' > "$RUNNER_TEMP/sway.conf"
           sway -c "$RUNNER_TEMP/sway.conf" >"$RUNNER_TEMP/sway.log" 2>&1 &
           compositor=$!
@@ -40,6 +43,9 @@ jobs:
           for i in {1..100}; do ls "$XDG_RUNTIME_DIR"/sway-ipc*.sock >/dev/null 2>&1 && break; sleep .1; done
           export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc*.sock | head -1)
           export WAYLAND_DISPLAY=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -printf '%f' | head -1)
+          sleep 1
+          export SWAY_WINDOW=$(xdotool search --sync --onlyvisible --name '.*' | tail -1)
+          unset DISPLAY
           /usr/bin/python3 - <<'PY'
           import hashlib, io, json, os, pathlib, subprocess, time
           from PIL import Image, ImageChops
@@ -54,22 +60,25 @@ jobs:
           def sway(*args):
               subprocess.run(['swaymsg',*args], check=True, stdout=subprocess.DEVNULL)
               time.sleep(.22)
+          def x(*args):
+              subprocess.run(['xdotool',*map(str,args)],check=True,env=dict(os.environ,DISPLAY=':91'))
+              time.sleep(.3)
           def size(w,h):
-              sway('output HEADLESS-1 mode %dx%d' % (w,h))
+              x('windowsize',os.environ['SWAY_WINDOW'],w,h)
+              x('windowfocus',os.environ['SWAY_WINDOW'])
               assert snap().size == (w,h)
               print('Wayland',w,h)
           def snap():
               return Image.open(io.BytesIO(subprocess.check_output(['grim','-']))).convert('RGB')
           def key(k):
-              subprocess.run(['wtype','-M','ctrl','-k',k,'-m','ctrl'],check=True)
+              x('key','ctrl+'+k)
               time.sleep(.35)
           def inspect():
               image=snap()
               image.resize((image.width*3,image.height*3)).save('/tmp/reader.png')
               subprocess.run(['tesseract','/tmp/reader.png','stdout','--psm','6'])
           def click(x,y):
-              sway(f'seat seat0 cursor set {x} {y}')
-              subprocess.run(['wlrctl','pointer','click','left'],check=True)
+              globals()['x']('mousemove',x,y,'sleep',0.15,'click',1)
               time.sleep(.25)
           def changed(a,b,box):
               return ImageChops.difference(a.crop(box),b.crop(box)).getbbox() is not None
@@ -87,9 +96,9 @@ jobs:
           assert read_count()==1,read_count()
           click(300,y+27)
           assert read_count()==2
-          sway('seat seat0 cursor set 670 310')
+          x('mousemove',670,310)
           before=snap()
-          subprocess.run(['wlrctl','pointer','scroll','10000','0'],check=True)
+          x('click','--repeat',120,'--delay',12,5)
           time.sleep(1)
           after=snap()
           assert changed(before,after,(470,120,845,540))
@@ -104,7 +113,7 @@ jobs:
           size(550,320)
           before=snap()
           inspect()
-          click(257,55)
+          click(257,58)
           assert changed(before,snap(),(225,50,550,320))
           size(1400,900)
           assert app.poll() is None
