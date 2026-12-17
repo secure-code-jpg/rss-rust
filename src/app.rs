@@ -12,8 +12,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Theme, Window, WindowId};
+use winit::window::{Fullscreen, Theme, Window, WindowId};
 
 use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::feed::full::Content;
@@ -255,6 +256,8 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
     let event_loop = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
     let repaint_proxy = proxy.clone();
     ctx.set_request_repaint_callback(move |request| {
         if let Some(deadline) = Instant::now().checked_add(request.delay) {
@@ -267,6 +270,7 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
     };
     let reader = Reader::new(ctx, proxy, store, subscriptions, client, status);
     let mut app = Desktop {
+        modifiers: ModifiersState::empty(),
         reader,
         display: None,
         deadline: None,
@@ -300,6 +304,8 @@ struct Reader<P = EventLoopProxy<Notification>> {
     article_view: ArticleView,
     request_number: u64,
     reset_scroll: bool,
+    text_size: i32,
+    fullscreen: bool,
     bulk_selection: Option<BTreeSet<usize>>,
     undo: VecDeque<Deletion>,
     new_url: String,
@@ -345,6 +351,8 @@ impl<P> Reader<P> {
             article_view: ArticleView::Feed,
             request_number: 0,
             reset_scroll: false,
+            text_size: 20,
+            fullscreen: false,
             bulk_selection: None,
             undo: VecDeque::new(),
             new_url: String::new(),
@@ -360,6 +368,14 @@ impl<P> Reader<P> {
             reader.select_feed(0);
         }
         reader
+    }
+
+    fn resize_text(&mut self, delta: i32) {
+        self.text_size = if delta == 0 {
+            20
+        } else {
+            (self.text_size + delta).clamp(12, 52)
+        };
     }
 
     fn open_article(&mut self, index: Option<usize>) {
@@ -1056,7 +1072,48 @@ impl Reader {
         self.status = Some(status.unwrap_or_else(|error| format!("{error:#}")));
     }
 
+    fn set_fullscreen(&mut self, window: &Window, enabled: bool) {
+        self.fullscreen = enabled;
+        window.set_fullscreen(enabled.then_some(Fullscreen::Borderless(None)));
+        window.request_redraw();
+    }
+
+    fn reading_controls(&mut self, ui: &mut egui::Ui, window: &Window) {
+        let label = if self.fullscreen {
+            "Exit full screen"
+        } else {
+            "Full screen"
+        };
+        if ui.button(label).on_hover_text("F11").clicked() {
+            self.set_fullscreen(window, !self.fullscreen);
+        }
+        if ui.button("A−").on_hover_text("Ctrl+-").clicked() {
+            self.resize_text(-2);
+        }
+        if ui.button("A+").on_hover_text("Ctrl++").clicked() {
+            self.resize_text(2);
+        }
+        let size = format!("{} pt", self.text_size);
+        if ui.button(size).on_hover_text("Reset · Ctrl+0").clicked() {
+            self.resize_text(0);
+        }
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, window: &Arc<Window>) {
+        if self.fullscreen {
+            if let (Some(feed), Some(_)) = (self.selected_feed, self.selected_article) {
+                egui::CentralPanel::default().show(root, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        self.reading_controls(ui, window);
+                        ui.add_enabled_ui(!self.busy, |ui| self.content_controls(ui));
+                    });
+                    ui.separator();
+                    self.article_body(ui, feed, false);
+                });
+                return;
+            }
+            self.set_fullscreen(window, false);
+        }
         let mut editing_url = false;
         egui::Panel::top("toolbar").show(root, |ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
@@ -1301,7 +1358,7 @@ impl Reader {
             {
                 self.open_article(None);
             }
-            ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
+            ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui, window, youtube));
             ui.separator();
             let mut list = ui.available_rect_before_wrap();
             let mut body = list;
@@ -1371,6 +1428,7 @@ impl Reader {
             let url = &self.subscriptions[feed_index].url;
             let profile = crate::feed::is_profile_feed(url);
             let full = self.article_view.visible();
+            let size = self.text_size as f32;
             let article = &mut self.cache.articles[index];
             let preview = profile && article.profile_title_is_preview();
             let mut scroll = ScrollArea::vertical()
@@ -1382,7 +1440,7 @@ impl Reader {
             scroll.show(ui, |ui| {
                 ui.add_space(6.0);
                 if !preview {
-                    let title = RichText::new(&article.title).size(23.0).strong();
+                    let title = RichText::new(&article.title).size(size + 5.0).strong();
                     ui.add(Label::new(title).wrap());
                 }
                 if let Some(date) = &article.date {
@@ -1401,7 +1459,7 @@ impl Reader {
                         ui.weak("Fetch this channel again to obtain video links.");
                     }
                 } else if let Some(content) = full {
-                    let text = RichText::new(&content.text).size(18.0);
+                    let text = RichText::new(&content.text).size(size);
                     ui.add(Label::new(text).wrap().selectable(true));
                     if content.truncated {
                         ui.weak("Article truncated at 128 KiB.");
@@ -1409,7 +1467,6 @@ impl Reader {
                 } else if article.text.is_empty() {
                     ui.weak("This feed supplied no article text.");
                 } else {
-                    let size = if profile { 19.0 } else { 18.0 };
                     let text = RichText::new(&article.text).size(size);
                     ui.add(Label::new(text).wrap().selectable(true));
                 }
@@ -1515,7 +1572,7 @@ impl Reader {
         }
     }
 
-    fn article_controls(&mut self, ui: &mut egui::Ui) {
+    fn article_controls(&mut self, ui: &mut egui::Ui, window: &Window, youtube: bool) {
         let mut deleting = None;
         ui.horizontal_wrapped(|ui| {
             if let Some(indices) = self.bulk_selection.as_mut() {
@@ -1550,7 +1607,8 @@ impl Reader {
                     {
                         self.status = Some(format!("{error:#}"));
                     }
-                    if deleting.is_none() {
+                    if deleting.is_none() && !youtube {
+                        self.reading_controls(ui, window);
                         self.content_controls(ui);
                     }
                 }
@@ -1654,10 +1712,28 @@ impl Display {
 }
 
 struct Desktop {
+    modifiers: ModifiersState,
     reader: Reader,
     display: Option<Display>,
     deadline: Option<Instant>,
     error: Option<anyhow::Error>,
+}
+
+fn zoom_key(key: &Key, physical: PhysicalKey) -> Option<i32> {
+    if let Key::Character(symbol) = key {
+        match symbol.as_str() {
+            "+" | "=" => return Some(2),
+            "-" | "−" => return Some(-2),
+            "0" => return Some(0),
+            _ => {}
+        }
+    }
+    match physical {
+        PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => Some(2),
+        PhysicalKey::Code(KeyCode::Minus | KeyCode::NumpadSubtract) => Some(-2),
+        PhysicalKey::Code(KeyCode::Digit0 | KeyCode::Numpad0) => Some(0),
+        _ => None,
+    }
 }
 
 impl ApplicationHandler<Notification> for Desktop {
@@ -1704,6 +1780,35 @@ impl ApplicationHandler<Notification> for Desktop {
         };
         if display.window.id() != id {
             return;
+        }
+        match &event {
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::Focused(false) => self.modifiers = ModifiersState::empty(),
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                if self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key()
+                    && let Some(delta) = zoom_key(&event.logical_key, event.physical_key)
+                {
+                    self.reader.resize_text(delta);
+                    display.window.request_redraw();
+                    return;
+                }
+                let toggle = event.logical_key == Key::Named(NamedKey::F11);
+                let exit = event.logical_key == Key::Named(NamedKey::Escape);
+                let active = self.reader.fullscreen;
+                let readable = self.reader.selected_article.is_some()
+                    && self.reader.bulk_selection.is_none()
+                    && self.reader.selected_feed.is_some_and(|index| {
+                        crate::feed::youtube_channel_id(&self.reader.subscriptions[index].url)
+                            .is_none()
+                    });
+                if !event.repeat && ((toggle && readable) || (exit && active)) {
+                    self.reader.set_fullscreen(&display.window, !active);
+                    return;
+                }
+            }
+            _ => {}
         }
         if event == WindowEvent::CloseRequested {
             event_loop.exit();
@@ -2269,6 +2374,27 @@ mod tests {
         assert_eq!(serde_json::to_vec(&reader.cache)?, original);
         reader.select_feed(1);
         assert!(reader.article_view.visible().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reading_zoom_handles_shifted_keys_keypad_and_limits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let plus = Key::Character("+".into());
+        assert_eq!(zoom_key(&plus, KeyCode::Equal.into()), Some(2));
+        assert_eq!(zoom_key(&plus, KeyCode::Minus.into()), Some(2));
+        let key = Key::Named(NamedKey::Enter);
+        assert_eq!(zoom_key(&key, KeyCode::NumpadSubtract.into()), Some(-2));
+        assert_eq!(zoom_key(&key, KeyCode::NumpadAdd.into()), Some(2));
+        assert_eq!(zoom_key(&key, KeyCode::Digit0.into()), Some(0));
+        assert_eq!(zoom_key(&key, KeyCode::KeyZ.into()), None);
+        reader.resize_text(50);
+        assert_eq!(reader.text_size, 52);
+        reader.resize_text(-50);
+        assert_eq!(reader.text_size, 12);
+        reader.resize_text(0);
+        assert_eq!(reader.text_size, 20);
         Ok(())
     }
 }

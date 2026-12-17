@@ -2,6 +2,7 @@ mod app;
 mod articles;
 mod dns;
 mod feed;
+mod fonts;
 mod proxy;
 mod render;
 mod sandbox;
