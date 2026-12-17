@@ -13,6 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable && rustup component add rustfmt
+      - run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk fonts-noto-core && test -s /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
       - run: cargo fmt --check
       - if: success() || failure()
         run: cargo test --locked
@@ -104,12 +105,21 @@ jobs:
           assert changed(before,after,(470,120,845,540))
           assert not changed(before,after,(230,120,400,540))
           print("Changed article without scrolling headlines")
-          before=after
-          for k in ['equal','minus','plus','0']:
+          x("key","F11")
+          time.sleep(.5)
+          def check_size(expected):
+              im = snap().crop((0,0,540,45))
+              im.resize((1620,135)).save('/tmp/size.png')
+              words = subprocess.check_output(['tesseract','/tmp/size.png','stdout','--psm','6'],text=True)
+              print('Reading toolbar',words)
+              assert str(expected) in words and 'Exit' in words,words
+          check_size(20)
+          for k,points in [('equal',22),('minus',20),('shift+equal',22),('KP_Add',24),('KP_Subtract',22),('0',20)]:
               key(k)
-              after=snap()
-              assert changed(before,after,(0,0,860,550)),k
-              before=after
+              check_size(points)
+          x('key','Escape')
+          time.sleep(.5)
+          assert changed(after,snap(),(0,0,860,550))
           size(550,320)
           before=snap()
           inspect()
