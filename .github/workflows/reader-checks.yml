@@ -31,8 +31,8 @@ jobs:
           timeout 5s target/debug/plain-rss || test $? = 124
       - name: Check reader sizes, article scrolling, keyboard zoom and navigation
         run: |
-          sudo apt-get install -y sway grim wtype wlrctl python3-pil
-          export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_RUNTIME_DIR=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d)
+          sudo apt-get install -y sway grim wtype wlrctl python3-pil tesseract-ocr
+          export WLR_HEADLESS_POINTERS=1 WLR_HEADLESS_KEYBOARDS=1 WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_RUNTIME_DIR=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d)
           echo 'default_border none' > "$RUNNER_TEMP/sway.conf"
           sway -c "$RUNNER_TEMP/sway.conf" >"$RUNNER_TEMP/sway.log" 2>&1 &
           compositor=$!
@@ -63,10 +63,14 @@ jobs:
           def key(k):
               subprocess.run(['wtype','-M','ctrl','-k',k,'-m','ctrl'],check=True)
               time.sleep(.35)
+          def inspect():
+              image=snap()
+              image.resize((image.width*3,image.height*3)).save('/tmp/reader.png')
+              subprocess.run(['tesseract','/tmp/reader.png','stdout','--psm','6'])
           def click(x,y):
               sway(f'seat seat0 cursor set {x} {y}')
-              sway('seat seat0 cursor press button1')
-              sway('seat seat0 cursor release button1')
+              subprocess.run(['wlrctl','pointer','click','left'],check=True)
+              time.sleep(.25)
           def changed(a,b,box):
               return ImageChops.difference(a.crop(box),b.crop(box)).getbbox() is not None
           size(860,560)
@@ -75,10 +79,12 @@ jobs:
           assert app.poll() is None
           def read_count():
               return sum(x['read'] for x in json.loads(cache.read_text()).get('history',{}).values())
-          for y in range(66,176,18):
+          inspect()
+          for y in range(89,192,18):
               click(300,y)
               if read_count(): break
-          assert read_count()==1
+          inspect()
+          assert read_count()==1,read_count()
           click(300,y+27)
           assert read_count()==2
           sway('seat seat0 cursor set 670 310')
@@ -97,6 +103,7 @@ jobs:
               before=after
           size(550,320)
           before=snap()
+          inspect()
           click(257,55)
           assert changed(before,snap(),(225,50,550,320))
           size(1400,900)
