@@ -65,7 +65,11 @@ impl Content {
 }
 
 fn useful(text: &str) -> bool {
-    text.chars().filter(|c| c.is_alphanumeric()).take(24).count() >= 24
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(24)
+        .count()
+        >= 24
 }
 
 // Keep one extra character to distinguish truncation from an exact fit.
@@ -107,7 +111,10 @@ fn skip(name: &[u8]) -> bool {
 }
 
 pub fn parse(bytes: &[u8], gzip: bool) -> Result<Content> {
-    ensure!(bytes.len() <= xml::MAX_BYTES, "Article exceeds download limit");
+    ensure!(
+        bytes.len() <= xml::MAX_BYTES,
+        "Article exceeds download limit"
+    );
     let decoded;
     let bytes = if gzip {
         decoded = decode_gzip(bytes)?;
@@ -200,7 +207,9 @@ pub fn parse(bytes: &[u8], gzip: bool) -> Result<Content> {
         .context("No readable article text found")?;
     let text = text.trim();
     let content = Content {
-        text: text[..text.floor_char_boundary(MAX_FULL_TEXT)].trim_end().to_owned(),
+        text: text[..text.floor_char_boundary(MAX_FULL_TEXT)]
+            .trim_end()
+            .to_owned(),
         truncated: text.len() > MAX_FULL_TEXT,
     };
     content.validate()?;

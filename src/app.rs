@@ -1047,7 +1047,9 @@ impl Reader {
                 self.client = client.is_usable().then_some(client);
                 Ok(self.finish_fetch(report))
             }
-            Notification::Repaint(_) | Notification::FetchProgress(_) | Notification::Article(_) => {
+            Notification::Repaint(_)
+            | Notification::FetchProgress(_)
+            | Notification::Article(_) => {
                 unreachable!()
             }
         };

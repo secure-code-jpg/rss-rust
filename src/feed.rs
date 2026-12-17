@@ -678,7 +678,10 @@ pub fn parse_download(bytes: &[u8], url: &Url, gzip: bool) -> Result<Feed> {
 }
 
 pub enum Target {
-    Feed { local_access: bool, allow_http: bool },
+    Feed {
+        local_access: bool,
+        allow_http: bool,
+    },
     Article,
 }
 
@@ -710,7 +713,11 @@ impl Network {
         };
         let deadline = Instant::now() + Duration::from_secs(22);
         let allow_http = allow_http && public_http_candidate(original);
-        let mut url = initial_fetch_url(original, allow_http)?;
+        let mut url = if article {
+            original.clone()
+        } else {
+            initial_fetch_url(original, allow_http)?
+        };
         let initial_port = url
             .port_or_known_default()
             .context("Feed URL has no port")?;
