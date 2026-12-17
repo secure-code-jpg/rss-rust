@@ -21,6 +21,8 @@ const MAX_IMPORT_REPLY: usize = xml::MAX_BYTES;
 const IMPORT_OPML: u8 = 2;
 const ALLOW_LOCAL: u8 = 1;
 const ALLOW_HTTP: u8 = 4;
+const FETCH_ARTICLE: u8 = 8;
+const PARSE_ARTICLE: u8 = 2;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(26);
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(32);
 const WORKER_RSS_LIMIT_KIB: u64 = 128 * 1024;
@@ -32,6 +34,7 @@ enum Reply {
     Ready,
     Error(String),
     Feed(feed::Feed),
+    Article(feed::full::Content),
     Subscriptions(Vec<store::Subscription>),
 }
 
@@ -139,11 +142,22 @@ pub fn serve_launcher() -> Result<()> {
 
 fn fetch_and_parse(request: &[u8]) -> Result<Vec<u8>> {
     let deadline = Instant::now() + WORKER_TIMEOUT;
-    let downloaded = Client::start_role("--fetch-worker")?.request(
+    let mut downloaded = Client::start_role("--fetch-worker")?.request(
         request,
         deadline.saturating_duration_since(Instant::now()),
         MAX_DOWNLOAD,
     )?;
+    // The launcher selects the offline parser mode from the original request.
+    // A downloader may only supply the gzip bit.
+    if downloaded.first() == Some(&DOWNLOAD_OK) {
+        ensure!(
+            downloaded.len() >= 4 && downloaded[1] <= 1,
+            "Invalid download header"
+        );
+        if request[0] == FETCH_ARTICLE {
+            downloaded[1] |= PARSE_ARTICLE;
+        }
+    }
     match downloaded.split_first() {
         Some((&DOWNLOAD_OK, payload)) if payload.len() >= 3 => Client::start_role("--feed-parser")?
             .request(
@@ -169,7 +183,8 @@ pub fn serve_feed_parser() -> Result<()> {
     };
     let parsed = (|| {
         let header = frame.get(..3).context("Missing download header")?;
-        ensure!(header[0] <= 1, "Invalid feed encoding");
+        ensure!(header[0] <= 3, "Invalid download encoding");
+        let gzip = header[0] & 1 != 0;
         let length = usize::from(u16::from_be_bytes([header[1], header[2]]));
         ensure!(length <= store::MAX_URL, "Feed URL is too long");
         let (url, bytes) = frame[3..]
@@ -180,11 +195,16 @@ pub fn serve_feed_parser() -> Result<()> {
             bytes.len() <= xml::MAX_BYTES,
             "Feed exceeds the download limit"
         );
-        feed::parse_download(bytes, &url, header[0] == 1)
+        if header[0] & PARSE_ARTICLE != 0 {
+            ensure!(feed::full::eligible(&url), "Invalid article URL");
+            feed::full::parse(bytes, gzip).map(Reply::Article)
+        } else {
+            feed::parse_download(bytes, &url, gzip).map(Reply::Feed)
+        }
     })();
     drop(frame);
     let response = match parsed {
-        Ok(feed) => serde_json::to_vec(&Reply::Feed(feed))?,
+        Ok(reply) => serde_json::to_vec(&reply)?,
         Err(error) => error_frame(error)?,
     };
     ensure!(response.len() <= MAX_FEED_REPLY, "Fetch reply is too large");
@@ -204,13 +224,20 @@ pub fn serve_worker() -> Result<()> {
     };
     let result = (|| {
         let (&approval, address) = request.split_first().context("Empty fetch request")?;
+        let url = store::feed_url(std::str::from_utf8(address).context("Invalid request")?)?;
+        if approval == FETCH_ARTICLE {
+            return network.download(&url, feed::Target::Article);
+        }
         ensure!(
             approval & !(ALLOW_LOCAL | ALLOW_HTTP) == 0,
             "Invalid fetch approval"
         );
-        let url = store::feed_url(std::str::from_utf8(address).context("Invalid request")?)?;
         let allow_http = approval & ALLOW_HTTP != 0;
-        let result = network.download(&url, approval & ALLOW_LOCAL != 0, allow_http);
+        let target = feed::Target::Feed {
+            local_access: approval & ALLOW_LOCAL != 0,
+            allow_http,
+        };
+        let result = network.download(&url, target);
         if feed::public_http_candidate(&url)
             && !allow_http
             && result
@@ -395,6 +422,23 @@ impl Client {
                 bail!("{}", feed::clean_title(&message))
             }
             _ => bail!("Fetch worker returned an unexpected response"),
+        }
+    }
+
+    pub fn fetch_article(&mut self, url: &Url) -> Result<feed::full::Content> {
+        ensure!(feed::full::eligible(url), "Invalid article URL");
+        let mut request = vec![FETCH_ARTICLE];
+        request.extend_from_slice(url.as_str().as_bytes());
+        let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY)?;
+        match serde_json::from_slice::<Reply>(&reply)? {
+            Reply::Article(content) => {
+                content.validate()?;
+                Ok(content)
+            }
+            Reply::Error(message) if message.len() <= 384 => {
+                bail!("{}", feed::clean_title(&message))
+            }
+            _ => bail!("Unexpected article response"),
         }
     }
 

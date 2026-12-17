@@ -1,3 +1,5 @@
+pub mod full;
+
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
@@ -39,6 +41,8 @@ pub struct Article {
     pub title_is_preview: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article_url: Option<Url>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -112,6 +116,11 @@ pub fn validate_articles(title: &str, articles: &[Article]) -> Result<()> {
                 && article.title.len() <= MAX_TITLE
                 && plain(&article.title)
                 && article.video_id.as_deref().is_none_or(valid_video_id)
+                && article.article_url.as_ref().is_none_or(|url| {
+                    article.video_id.is_none()
+                        && article.title_is_preview.is_none()
+                        && full::eligible(url)
+                })
                 && article.text.len() <= MAX_TEXT
                 && plain(&article.text)
                 && article
@@ -506,7 +515,13 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
             } else {
                 title
             };
+            let article_url = if youtube || profile {
+                None
+            } else {
+                entry.links.iter().find_map(|link| full::link(url, link))
+            };
             let mut article = Article {
+                article_url,
                 id,
                 title,
                 date,
@@ -662,6 +677,14 @@ pub fn parse_download(bytes: &[u8], url: &Url, gzip: bool) -> Result<Feed> {
     }
 }
 
+pub enum Target {
+    Feed {
+        local_access: bool,
+        allow_http: bool,
+    },
+    Article,
+}
+
 pub struct Network {
     dns: Arc<SystemDns>,
     proxies: ProxyRoutes,
@@ -677,15 +700,24 @@ impl Network {
         }
     }
 
-    pub fn download(
-        &self,
-        original: &Url,
-        local_access: bool,
-        allow_http: bool,
-    ) -> Result<Download> {
+    pub fn download(&self, original: &Url, target: Target) -> Result<Download> {
+        let (local_access, allow_http, article) = match target {
+            Target::Article => {
+                ensure!(full::eligible(original), "Invalid article URL");
+                (false, false, true)
+            }
+            Target::Feed {
+                local_access,
+                allow_http,
+            } => (local_access, allow_http, false),
+        };
         let deadline = Instant::now() + Duration::from_secs(22);
         let allow_http = allow_http && public_http_candidate(original);
-        let mut url = initial_fetch_url(original, allow_http)?;
+        let mut url = if article {
+            original.clone()
+        } else {
+            initial_fetch_url(original, allow_http)?
+        };
         let initial_port = url
             .port_or_known_default()
             .context("Feed URL has no port")?;
@@ -762,12 +794,14 @@ impl Network {
                     deadline,
                 },
             );
+            let accept = if article {
+                "text/html, application/xhtml+xml"
+            } else {
+                "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1"
+            };
             let response = agent
                 .get(uri)
-                .header(
-                    "Accept",
-                    "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1",
-                )
+                .header("Accept", accept)
                 .header(ACCEPT_ENCODING, "gzip, identity")
                 .call();
             let mut response = if proxy.is_some() {
@@ -792,6 +826,9 @@ impl Network {
                     .get(LOCATION)
                     .context("Redirect has no destination")?;
                 let next = redirect_url(&url, location.to_str()?)?;
+                if article {
+                    ensure!(full::eligible(&next), "Blocked article redirect");
+                }
                 if let Some(channel) = youtube_channel_id(original) {
                     ensure!(
                         youtube_feed_channel_id(&next) == Some(channel)
@@ -808,6 +845,14 @@ impl Network {
                 "Feed returned HTTP {}",
                 response.status()
             );
+            if article {
+                let mut types = response.headers().get_all("Content-Type").iter();
+                let mime = types.next().context("Missing article content type")?;
+                ensure!(
+                    types.next().is_none() && full::html_type(mime.to_str()?),
+                    "The publisher did not return HTML"
+                );
+            }
             let mut encodings = response.headers().get_all(CONTENT_ENCODING).iter();
             let encoding = encodings.next().map(|value| value.to_str()).transpose()?;
             ensure!(
@@ -1155,6 +1200,7 @@ mod tests {
         let article: Article =
             serde_json::from_str(r#"{"title":"Old article","date":null,"text":"Text"}"#)?;
         assert!(article.video_id.is_none());
+        assert!(article.article_url.is_none());
         assert!(article.video_url().is_none());
         assert!(!serde_json::to_string(&article)?.contains("video_id"));
         Ok(())
@@ -1192,5 +1238,35 @@ mod tests {
         ] {
             assert!(validate_xml(bytes).is_err());
         }
+    }
+
+    #[test]
+    fn stores_only_eligible_article_links() -> Result<()> {
+        let url = Url::parse("https://example.org/news/feed")?;
+        let rss = br#"<rss version="2.0"><channel><title>News</title>
+            <link>https://example.org/</link><description>News</description>
+            <item><title>One</title><link>story#more</link></item>
+            <item><title>Two</title><link>http://localhost/private</link></item>
+            </channel></rss>"#;
+        let feed = parse(rss, &url)?;
+        assert_eq!(feed.articles[0].article_url, Some(url.join("story")?));
+        assert!(feed.articles[1].article_url.is_none());
+        let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom"><title>News</title>
+            <id>urn:feed</id><updated>2026-01-01T00:00:00Z</updated>
+            <entry><id>urn:item</id><title>One</title><updated>2026-01-01T00:00:00Z</updated>
+            <link rel="enclosure" href="/movie"/>
+            <link rel="alternate" type="application/pdf" href="/paper"/>
+            <link rel="alternate" type="text/html" href="/story"/>
+            </entry></feed>"#;
+        let mut feed = parse(atom, &url)?;
+        let article = &mut feed.articles[0];
+        assert_eq!(article.article_url, Some(url.join("/story")?));
+        let fingerprint = article.fingerprint();
+        article.article_url = Some(Url::parse("https://127.0.0.1/")?);
+        assert_eq!(article.fingerprint(), fingerprint);
+        assert!(feed.validate().is_err());
+        let profile = parse(rss, &url.join("/@example.rss")?)?;
+        assert!(profile.articles[0].article_url.is_none());
+        Ok(())
     }
 }

@@ -16,6 +16,7 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Theme, Window, WindowId};
 
 use crate::articles::{CachedFeed, DeletedArticle, Status};
+use crate::feed::full::Content;
 use crate::render::Painter;
 use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
 use crate::worker::Client;
@@ -40,6 +41,44 @@ enum Notification {
     Export(Result<bool>),
     FetchProgress(String),
     Fetch(Box<(Client, FetchReport)>),
+    Article(Box<(Client, ArticleRequest, Result<Content>)>),
+}
+
+struct ArticleRequest {
+    feed: Url,
+    id: String,
+    url: Url,
+    number: u64,
+}
+
+#[derive(Default)]
+enum ArticleView {
+    #[default]
+    Feed,
+    Loading,
+    Ready {
+        content: Content,
+        show_full: bool,
+    },
+    Failed,
+}
+
+impl ArticleView {
+    fn visible(&self) -> Option<&Content> {
+        match self {
+            Self::Ready {
+                content,
+                show_full: true,
+            } => Some(content),
+            _ => None,
+        }
+    }
+
+    fn toggle(&mut self) {
+        if let Self::Ready { show_full, .. } = self {
+            *show_full = !*show_full;
+        }
+    }
 }
 
 enum FetchTarget {
@@ -258,6 +297,9 @@ struct Reader<P = EventLoopProxy<Notification>> {
     confirming_reset: bool,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
+    article_view: ArticleView,
+    request_number: u64,
+    reset_scroll: bool,
     bulk_selection: Option<BTreeSet<usize>>,
     undo: VecDeque<Deletion>,
     new_url: String,
@@ -300,6 +342,9 @@ impl<P> Reader<P> {
             confirming_reset: false,
             selected_feed: None,
             selected_article: None,
+            article_view: ArticleView::Feed,
+            request_number: 0,
+            reset_scroll: false,
             bulk_selection: None,
             undo: VecDeque::new(),
             new_url: String::new(),
@@ -315,6 +360,60 @@ impl<P> Reader<P> {
             reader.select_feed(0);
         }
         reader
+    }
+
+    fn open_article(&mut self, index: Option<usize>) {
+        if self.selected_article != index {
+            self.article_view = ArticleView::Feed;
+            self.reset_scroll = true;
+            self.selected_article = index;
+        }
+    }
+
+    fn publisher(&self) -> Option<&Url> {
+        let feed = &self.subscriptions.get(self.selected_feed?)?.url;
+        if crate::feed::is_profile_feed(feed) || crate::feed::youtube_channel_id(feed).is_some() {
+            return None;
+        }
+        let article = self.cache.articles.get(self.selected_article?)?;
+        article.article_url.as_ref()
+    }
+
+    fn begin_article(&mut self) -> Option<ArticleRequest> {
+        if self.busy || !matches!(self.article_view, ArticleView::Feed | ArticleView::Failed) {
+            return None;
+        }
+        let url = self.publisher()?.clone();
+        self.request_number = self.request_number.wrapping_add(1);
+        let request = ArticleRequest {
+            feed: self.subscriptions[self.selected_feed?].url.clone(),
+            id: self.cache.articles[self.selected_article?].id.clone(),
+            url,
+            number: self.request_number,
+        };
+        self.article_view = ArticleView::Loading;
+        Some(request)
+    }
+
+    fn finish_article(&mut self, request: ArticleRequest, result: Result<Content>) {
+        if !matches!(self.article_view, ArticleView::Loading)
+            || self.request_number != request.number
+            || self.selected_feed.map(|i| &self.subscriptions[i].url) != Some(&request.feed)
+            || self.selected_article.map(|i| &self.cache.articles[i].id) != Some(&request.id)
+            || self.publisher() != Some(&request.url)
+        {
+            return;
+        }
+        self.article_view = match result {
+            Ok(content) => {
+                self.reset_scroll = true;
+                ArticleView::Ready {
+                    content,
+                    show_full: true,
+                }
+            }
+            Err(_) => ArticleView::Failed,
+        };
     }
 
     fn rebuild_rows(&mut self) {
@@ -366,7 +465,7 @@ impl<P> Reader<P> {
                 CachedFeed::default()
             }
         };
-        self.selected_article = None;
+        self.open_article(None);
         self.bulk_selection = None;
     }
 
@@ -481,7 +580,7 @@ impl<P> Reader<P> {
             self.cache_error = None;
             self.cache_stamp = None;
             self.confirming_reset = false;
-            self.selected_article = None;
+            self.open_article(None);
             self.bulk_selection = None;
             self.cache = CachedFeed::default();
         } else {
@@ -546,7 +645,7 @@ impl<P> Reader<P> {
         }
         self.remember(Deletion::Articles { url, deleted });
         self.update_selected_new_count();
-        self.selected_article = None;
+        self.open_article(None);
         self.bulk_selection = None;
         self.status = Some(format!(
             "Deleted {} · Ctrl+Z to undo",
@@ -889,7 +988,34 @@ impl Reader {
         });
     }
 
+    fn fetch_article(&mut self) {
+        if self.client.is_none() {
+            return;
+        }
+        let Some(request) = self.begin_article() else {
+            return;
+        };
+        let mut client = self.client.take().expect("checked above");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = client.fetch_article(&request.url);
+            let reply = Box::new((client, request, result));
+            let _ = proxy.send_event(Notification::Article(reply));
+        });
+    }
+
     fn handle_result(&mut self, notification: Notification) {
+        // Keep navigation available during article downloads. Only the client
+        // is borrowed, so a late reply must not clear another operation's busy flag.
+        if let Notification::Article(reply) = notification {
+            let (client, request, result) = *reply;
+            self.client = client.is_usable().then_some(client);
+            self.finish_article(request, result);
+            if self.client.is_none() {
+                self.status = Some("Download worker stopped. Restart to fetch again.".into());
+            }
+            return;
+        }
         if let Notification::FetchProgress(message) = notification {
             if self
                 .stop_fetch
@@ -921,7 +1047,11 @@ impl Reader {
                 self.client = client.is_usable().then_some(client);
                 Ok(self.finish_fetch(report))
             }
-            Notification::Repaint(_) | Notification::FetchProgress(_) => unreachable!(),
+            Notification::Repaint(_)
+            | Notification::FetchProgress(_)
+            | Notification::Article(_) => {
+                unreachable!()
+            }
         };
         self.status = Some(status.unwrap_or_else(|error| format!("{error:#}")));
     }
@@ -1169,7 +1299,7 @@ impl Reader {
                 && self.bulk_selection.is_none()
                 && ui.button("Back to headlines").clicked()
             {
-                self.selected_article = None;
+                self.open_article(None);
             }
             ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
             ui.separator();
@@ -1227,7 +1357,7 @@ impl Reader {
             });
         if let Some(index) = opened {
             ui.ctx().request_repaint();
-            self.selected_article = Some(index);
+            self.open_article(Some(index));
             if !matches!(self.cache.status(index), Status::Read)
                 && let Err(error) = self.mark_read(index, true)
             {
@@ -1240,40 +1370,50 @@ impl Reader {
         if let Some(index) = self.selected_article {
             let url = &self.subscriptions[feed_index].url;
             let profile = crate::feed::is_profile_feed(url);
+            let full = self.article_view.visible();
             let article = &mut self.cache.articles[index];
             let preview = profile && article.profile_title_is_preview();
-            ScrollArea::vertical()
+            let mut scroll = ScrollArea::vertical()
                 .id_salt(("article", url.as_str(), article.id.as_str()))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    if !preview {
-                        let title = RichText::new(&article.title).size(23.0).strong();
-                        ui.add(Label::new(title).wrap());
-                    }
-                    if let Some(date) = &article.date {
-                        ui.weak(date);
-                    }
-                    if !preview || article.date.is_some() {
-                        ui.add_space(8.0);
-                    }
-                    if youtube {
-                        if let Some(link) = article.video_url() {
-                            if ui.button("Copy video link").clicked() {
-                                ui.ctx().copy_text(link.clone());
-                            }
-                            ui.add(Label::new(link).wrap().selectable(true));
-                        } else {
-                            ui.weak("Fetch this channel again to obtain video links.");
+                .auto_shrink([false, false]);
+            if std::mem::take(&mut self.reset_scroll) {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                ui.add_space(6.0);
+                if !preview {
+                    let title = RichText::new(&article.title).size(23.0).strong();
+                    ui.add(Label::new(title).wrap());
+                }
+                if let Some(date) = &article.date {
+                    ui.weak(date);
+                }
+                if !preview || article.date.is_some() {
+                    ui.add_space(8.0);
+                }
+                if youtube {
+                    if let Some(link) = article.video_url() {
+                        if ui.button("Copy video link").clicked() {
+                            ui.ctx().copy_text(link.clone());
                         }
-                    } else if article.text.is_empty() {
-                        ui.weak("This feed supplied no article text.");
+                        ui.add(Label::new(link).wrap().selectable(true));
                     } else {
-                        let size = if profile { 19.0 } else { 18.0 };
-                        let text = RichText::new(&article.text).size(size);
-                        ui.add(Label::new(text).wrap().selectable(true));
+                        ui.weak("Fetch this channel again to obtain video links.");
                     }
-                });
+                } else if let Some(content) = full {
+                    let text = RichText::new(&content.text).size(18.0);
+                    ui.add(Label::new(text).wrap().selectable(true));
+                    if content.truncated {
+                        ui.weak("Article truncated at 128 KiB.");
+                    }
+                } else if article.text.is_empty() {
+                    ui.weak("This feed supplied no article text.");
+                } else {
+                    let size = if profile { 19.0 } else { 18.0 };
+                    let text = RichText::new(&article.text).size(size);
+                    ui.add(Label::new(text).wrap().selectable(true));
+                }
+            });
         } else {
             ui.label(if youtube {
                 "Select a video to copy its link."
@@ -1341,6 +1481,40 @@ impl Reader {
         }
     }
 
+    fn content_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(host) = self.publisher().and_then(Url::host_str) else {
+            return;
+        };
+        match &self.article_view {
+            ArticleView::Loading => {
+                ui.weak(format!("Fetching from {host}…"));
+            }
+            ArticleView::Ready { show_full, .. } => {
+                let label = if *show_full {
+                    "Show feed text"
+                } else {
+                    "Show full content"
+                };
+                if ui.button(label).clicked() {
+                    self.article_view.toggle();
+                    self.reset_scroll = true;
+                }
+            }
+            ArticleView::Feed | ArticleView::Failed => {
+                let failed = matches!(self.article_view, ArticleView::Failed);
+                let button = egui::Button::new("Fetch full content");
+                let clicked = ui.add_enabled(self.client.is_some(), button).clicked();
+                ui.weak(host);
+                if failed {
+                    ui.weak("Could not load readable text. Try again.");
+                }
+                if clicked {
+                    self.fetch_article();
+                }
+            }
+        }
+    }
+
     fn article_controls(&mut self, ui: &mut egui::Ui) {
         let mut deleting = None;
         ui.horizontal_wrapped(|ui| {
@@ -1375,6 +1549,9 @@ impl Reader {
                         && let Err(error) = self.mark_read(index, !read)
                     {
                         self.status = Some(format!("{error:#}"));
+                    }
+                    if deleting.is_none() {
+                        self.content_controls(ui);
                     }
                 }
             }
@@ -1582,6 +1759,7 @@ mod tests {
                     text: String::new(),
                     title_is_preview: None,
                     video_id: None,
+                    article_url: None,
                 }],
             },
         )
@@ -1599,6 +1777,7 @@ mod tests {
                     text: "a".repeat(bytes),
                     title_is_preview: None,
                     video_id: None,
+                    article_url: None,
                 })
                 .collect(),
         }
@@ -2042,6 +2221,54 @@ mod tests {
         assert_eq!(reader.subscriptions.len(), 1);
         assert!(reader.cache_error.is_some());
         fs::set_permissions(articles, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[test]
+    fn full_content_is_manual_temporary_and_scoped_to_one_request() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        reader.apply_subscriptions(subscriptions()?)?;
+        let mut feed = issue(&[1, 2], 24);
+        feed.articles[0].article_url = Some(Url::parse("https://example.org/story")?);
+        reader
+            .store
+            .cache_writer()?
+            .save_feed(&reader.subscriptions[0].url, feed)?;
+        reader.select_feed(0);
+        reader.open_article(Some(0));
+        let original = serde_json::to_vec(&reader.cache)?;
+        let _ = reader.fetch_targets(FetchTarget::All);
+        let _ = reader.fetch_targets(FetchTarget::Selected(0));
+        assert_eq!(reader.request_number, 0);
+
+        let stale = reader.begin_article().unwrap();
+        assert!(reader.begin_article().is_none());
+        assert_eq!(reader.request_number, 1);
+        reader.open_article(Some(1));
+        assert!(reader.begin_article().is_none());
+        reader.open_article(Some(0));
+        let retry = reader.begin_article().unwrap();
+        let content = || Content {
+            text: "Here is the complete article from the publisher.".into(),
+            truncated: false,
+        };
+        reader.finish_article(stale, Ok(content()));
+        assert!(matches!(reader.article_view, ArticleView::Loading));
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        reader.finish_article(retry, Err(timeout.into()));
+        assert!(matches!(reader.article_view, ArticleView::Failed));
+        let request = reader.begin_article().unwrap();
+        reader.finish_article(request, Ok(content()));
+        assert_eq!(reader.article_view.visible().unwrap().text, content().text);
+        reader.article_view.toggle();
+        assert!(reader.article_view.visible().is_none());
+        reader.article_view.toggle();
+        assert!(reader.article_view.visible().is_some());
+        assert_eq!(reader.request_number, 3);
+        assert_eq!(serde_json::to_vec(&reader.cache)?, original);
+        reader.select_feed(1);
+        assert!(reader.article_view.visible().is_none());
         Ok(())
     }
 }
