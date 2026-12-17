@@ -29,3 +29,80 @@ jobs:
           for i in {1..100}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .1; done
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
           timeout 5s target/debug/plain-rss || test $? = 124
+      - name: Check reader sizes, article scrolling, keyboard zoom and navigation
+        run: |
+          sudo apt-get install -y sway grim wtype wlrctl python3-pil
+          export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_RUNTIME_DIR=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d)
+          echo 'default_border none' > "$RUNNER_TEMP/sway.conf"
+          sway -c "$RUNNER_TEMP/sway.conf" >"$RUNNER_TEMP/sway.log" 2>&1 &
+          compositor=$!
+          trap 'kill "$compositor" || true' EXIT
+          for i in {1..100}; do ls "$XDG_RUNTIME_DIR"/sway-ipc*.sock >/dev/null 2>&1 && break; sleep .1; done
+          export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc*.sock | head -1)
+          export WAYLAND_DISPLAY=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -printf '%f' | head -1)
+          /usr/bin/python3 - <<'PY'
+          import hashlib, io, json, os, pathlib, subprocess, time
+          from PIL import Image, ImageChops
+          d = pathlib.Path(os.environ["XDG_DATA_HOME"]) / 'plain-rss'
+          (d / 'articles').mkdir(parents=True)
+          url = 'https://example.org/rss'
+          (d / 'subscriptions.json').write_text(json.dumps([dict(title="Example",url=url)]))
+          cache = d / 'articles' / (hashlib.sha256(url.encode()).hexdigest()+'.json')
+          cache.write_text(json.dumps(dict(title="Example",articles=[
+              dict(id=f'{i:064x}', title=f'Story {i}', date=None, text=('Long story about the seasons. '*300)+ 'The end!')
+              for i in range(1,31)])))
+          def sway(*args):
+              subprocess.run(['swaymsg',*args], check=True, stdout=subprocess.DEVNULL)
+              time.sleep(.22)
+          def size(w,h):
+              sway('output HEADLESS-1 mode %dx%d' % (w,h))
+              assert snap().size == (w,h)
+              print('Wayland',w,h)
+          def snap():
+              return Image.open(io.BytesIO(subprocess.check_output(['grim','-']))).convert('RGB')
+          def key(k):
+              subprocess.run(['wtype','-M','ctrl','-k',k,'-m','ctrl'],check=True)
+              time.sleep(.35)
+          def click(x,y):
+              sway(f'seat seat0 cursor set {x} {y}')
+              sway('seat seat0 cursor press button1')
+              sway('seat seat0 cursor release button1')
+          def changed(a,b,box):
+              return ImageChops.difference(a.crop(box),b.crop(box)).getbbox() is not None
+          size(860,560)
+          app=subprocess.Popen(['target/debug/plain-rss'])
+          time.sleep(1.5)
+          assert app.poll() is None
+          def read_count():
+              return sum(x['read'] for x in json.loads(cache.read_text()).get('history',{}).values())
+          for y in range(66,176,18):
+              click(300,y)
+              if read_count(): break
+          assert read_count()==1
+          click(300,y+27)
+          assert read_count()==2
+          sway('seat seat0 cursor set 670 310')
+          before=snap()
+          subprocess.run(['wlrctl','pointer','scroll','10000','0'],check=True)
+          time.sleep(1)
+          after=snap()
+          assert changed(before,after,(470,120,845,540))
+          assert not changed(before,after,(230,120,400,540))
+          print("Changed article without scrolling headlines")
+          before=after
+          for k in ['equal','minus','plus','0']:
+              key(k)
+              after=snap()
+              assert changed(before,after,(0,0,860,550)),k
+              before=after
+          size(550,320)
+          before=snap()
+          click(257,55)
+          assert changed(before,snap(),(225,50,550,320))
+          size(1400,900)
+          assert app.poll() is None
+          assert read_count() >= 2
+          print("Verified article selection, zoom and resize")
+          app.terminate()
+          app.wait(timeout=5)
+          PY
