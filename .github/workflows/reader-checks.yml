@@ -1,0 +1,31 @@
+name: Reader checks
+on:
+  push:
+    branches: [checks/plain-rss-reader-40bdee2]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt
+      - run: cargo fmt --check
+      - if: success() || failure()
+        run: cargo test --locked
+      - run: cargo run --locked -- --check-sandbox
+      - name: Wayland startup smoke test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y weston libxkbcommon0
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export WAYLAND_DISPLAY=reader-check
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 >"$RUNNER_TEMP/weston.log" 2>&1 &
+          compositor=$!
+          trap 'kill "$compositor" || true' EXIT
+          for i in {1..100}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .1; done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+          timeout 5s target/debug/plain-rss || test $? = 124

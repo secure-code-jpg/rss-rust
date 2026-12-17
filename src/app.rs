@@ -17,7 +17,7 @@ use winit::window::{Theme, Window, WindowId};
 
 use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::render::Painter;
-use crate::store::{self, CacheError, RemovedCache, SidebarSize, Store, Subscription};
+use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
 use crate::worker::Client;
 
 const MAX_UNDO: usize = 5;
@@ -237,6 +237,13 @@ pub fn run(mut client: Result<Client>) -> Result<()> {
     app.error.map_or(Ok(()), Err)
 }
 
+// The caller has already reserved the gap between the two panes.
+fn headline_width(available: f32) -> Option<f32> {
+    const MIN_LIST: f32 = 190.0;
+    const MIN_BODY: f32 = 380.0;
+    (available >= MIN_LIST + MIN_BODY).then(|| (available / 3.0).clamp(MIN_LIST, 320.0))
+}
+
 struct Reader<P = EventLoopProxy<Notification>> {
     ctx: egui::Context,
     proxy: P,
@@ -244,7 +251,6 @@ struct Reader<P = EventLoopProxy<Notification>> {
     subscriptions: Vec<Subscription>,
     subscription_rows: Vec<SubscriptionRow>,
     collapsed: [bool; 2],
-    sidebar_size: SidebarSize,
     new_counts: NewCounts,
     cache: CachedFeed,
     cache_error: Option<CacheError>,
@@ -278,11 +284,6 @@ impl<P> Reader<P> {
         client: Option<Client>,
         status: Option<String>,
     ) -> Self {
-        let mut status = status;
-        let sidebar_size = store.sidebar_size().unwrap_or_else(|error| {
-            status.get_or_insert_with(|| format!("Could not load sidebar size · {error:#}"));
-            SidebarSize::default()
-        });
         let mut new_counts = NewCounts::default();
         new_counts.load(&store, subscriptions.iter().skip(1).map(|feed| &feed.url));
         let mut reader = Self {
@@ -290,7 +291,6 @@ impl<P> Reader<P> {
             proxy,
             subscription_rows: Vec::with_capacity(subscriptions.len() + 2),
             collapsed: [false; 2],
-            sidebar_size,
             new_counts,
             store,
             subscriptions,
@@ -315,37 +315,6 @@ impl<P> Reader<P> {
             reader.select_feed(0);
         }
         reader
-    }
-
-    fn sidebar_size_control(&mut self, ui: &mut egui::Ui) -> f32 {
-        use SidebarSize::{Large, Normal, Small};
-        let label = |size| match size {
-            Small => "Small",
-            Normal => "Normal",
-            Large => "Large",
-        };
-        let previous = self.sidebar_size;
-        ui.horizontal(|ui| {
-            ui.label("Text size");
-            egui::ComboBox::from_id_salt("sidebar-size")
-                .width(82.0)
-                .selected_text(label(previous))
-                .show_ui(ui, |ui| {
-                    for size in [Small, Normal, Large] {
-                        ui.selectable_value(&mut self.sidebar_size, size, label(size));
-                    }
-                });
-        });
-        if self.sidebar_size != previous
-            && let Err(error) = self.store.save_sidebar_size(self.sidebar_size)
-        {
-            self.status = Some(format!("Could not save sidebar size · {error:#}"));
-        }
-        match self.sidebar_size {
-            Small => 13.0,
-            Normal => 15.0,
-            Large => 19.0,
-        }
     }
 
     fn rebuild_rows(&mut self) {
@@ -1090,7 +1059,7 @@ impl Reader {
                         }
                     }
                 }
-                let size = self.sidebar_size_control(ui);
+                let size = 15.0;
                 let font = egui::FontId::proportional(size);
                 let line = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
                 let height = (line.ceil() + 8.0).max(ui.spacing().interact_size.y);
@@ -1193,93 +1162,125 @@ impl Reader {
                 });
                 return;
             }
-            ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
-            let mut opened = None;
-            let max_list = (ui.available_height() * 0.32).clamp(72.0, 164.0);
-            ScrollArea::vertical()
-                .id_salt(("headlines", feed_index))
-                .max_height(max_list)
-                .auto_shrink([false, true])
-                .show_rows(ui, 24.0, self.cache.articles.len(), |ui, rows| {
-                    for index in rows {
-                        let article = &self.cache.articles[index];
-                        let state = match self.cache.status(index) {
-                            Status::New => "New",
-                            Status::Unread => "Unread",
-                            Status::Read => "Read",
-                        };
-                        let label = [state, " · ", &article.title].concat();
-                        let selected = self.bulk_selection.as_ref().map_or_else(
-                            || Some(index) == self.selected_article,
-                            |indices| indices.contains(&index),
-                        );
-                        let button = egui::Button::selectable(selected, label)
-                            .wrap_mode(TextWrapMode::Truncate)
-                            .min_size(egui::vec2(ui.available_width(), 24.0));
-                        if ui.add_enabled(!self.busy, button).clicked() {
-                            if let Some(indices) = self.bulk_selection.as_mut() {
-                                if !indices.remove(&index) {
-                                    indices.insert(index);
-                                }
-                            } else {
-                                opened = Some(index);
-                            }
-                        }
-                    }
-                });
-            if let Some(index) = opened {
-                self.selected_article = Some(index);
-                if !matches!(self.cache.status(index), Status::Read)
-                    && let Err(error) = self.mark_read(index, true)
-                {
-                    self.status = Some(format!("{error:#}"));
-                }
+            let gap = ui.spacing().item_spacing.x;
+            let width = headline_width(ui.available_width() - gap);
+            if width.is_none()
+                && self.selected_article.is_some()
+                && self.bulk_selection.is_none()
+                && ui.button("Back to headlines").clicked()
+            {
+                self.selected_article = None;
             }
+            ui.add_enabled_ui(!self.busy, |ui| self.article_controls(ui));
             ui.separator();
-            if let Some(index) = self.selected_article {
-                let profile = crate::feed::is_profile_feed(&self.subscriptions[feed_index].url);
-                let article = &mut self.cache.articles[index];
-                let preview = profile && article.profile_title_is_preview();
-                ScrollArea::vertical()
-                    .id_salt(("article", feed_index, index))
-                    .show(ui, |ui| {
-                        if !preview {
-                            let title = RichText::new(&article.title).size(21.0).strong();
-                            ui.add(Label::new(title).wrap());
-                        }
-                        if let Some(date) = &article.date {
-                            ui.weak(date);
-                        }
-                        if !preview || article.date.is_some() {
-                            ui.add_space(8.0);
-                        }
-                        if youtube {
-                            if let Some(link) = article.video_url() {
-                                if ui.button("Copy video link").clicked() {
-                                    ui.ctx().copy_text(link.clone());
-                                }
-                                ui.add(Label::new(link).wrap().selectable(true));
-                            } else {
-                                ui.weak("Fetch this channel again to obtain video links.");
-                            }
-                        } else if article.text.is_empty() {
-                            ui.weak("This feed supplied no article text.");
-                        } else {
-                            let mut text = RichText::new(&article.text);
-                            if profile {
-                                text = text.size(19.0);
-                            }
-                            ui.add(Label::new(text).wrap().selectable(true));
-                        }
-                    });
-            } else {
-                ui.label(if youtube {
-                    "Select a video to copy its link."
-                } else {
-                    "Select an article to read it."
-                });
+            let mut list = ui.available_rect_before_wrap();
+            let mut body = list;
+            let show_list = self.selected_article.is_none() || self.bulk_selection.is_some();
+            if let Some(width) = width {
+                list.max.x = list.min.x + width;
+                body.min.x = list.max.x + gap;
+            }
+            // Use the same child IDs in both layouts to retain scroll positions.
+            if width.is_some() || show_list {
+                let builder = egui::UiBuilder::new().id_salt("list").max_rect(list);
+                self.headlines(&mut ui.new_child(builder), feed_index);
+            }
+            if width.is_some() || !show_list {
+                let builder = egui::UiBuilder::new().id_salt("story").max_rect(body);
+                self.article_body(&mut ui.new_child(builder), feed_index, youtube);
             }
         });
+    }
+
+    fn headlines(&mut self, ui: &mut egui::Ui, feed_index: usize) {
+        let mut opened = None;
+        ScrollArea::vertical()
+            .id_salt(("headlines", self.subscriptions[feed_index].url.as_str()))
+            .auto_shrink([false, false])
+            .show_rows(ui, 24.0, self.cache.articles.len(), |ui, rows| {
+                for index in rows {
+                    let article = &self.cache.articles[index];
+                    let state = match self.cache.status(index) {
+                        Status::New => "New",
+                        Status::Unread => "Unread",
+                        Status::Read => "Read",
+                    };
+                    let label = [state, " · ", &article.title].concat();
+                    let selected = self.bulk_selection.as_ref().map_or_else(
+                        || Some(index) == self.selected_article,
+                        |indices| indices.contains(&index),
+                    );
+                    let button = egui::Button::selectable(selected, label)
+                        .wrap_mode(TextWrapMode::Truncate)
+                        .min_size(egui::vec2(ui.available_width(), 24.0));
+                    let response = ui.add_enabled(!self.busy, button);
+                    if response.on_hover_text(&article.title).clicked() {
+                        if let Some(indices) = self.bulk_selection.as_mut() {
+                            if !indices.remove(&index) {
+                                indices.insert(index);
+                            }
+                        } else {
+                            opened = Some(index);
+                        }
+                    }
+                }
+            });
+        if let Some(index) = opened {
+            ui.ctx().request_repaint();
+            self.selected_article = Some(index);
+            if !matches!(self.cache.status(index), Status::Read)
+                && let Err(error) = self.mark_read(index, true)
+            {
+                self.status = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    fn article_body(&mut self, ui: &mut egui::Ui, feed_index: usize, youtube: bool) {
+        if let Some(index) = self.selected_article {
+            let url = &self.subscriptions[feed_index].url;
+            let profile = crate::feed::is_profile_feed(url);
+            let article = &mut self.cache.articles[index];
+            let preview = profile && article.profile_title_is_preview();
+            ScrollArea::vertical()
+                .id_salt(("article", url.as_str(), article.id.as_str()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    if !preview {
+                        let title = RichText::new(&article.title).size(23.0).strong();
+                        ui.add(Label::new(title).wrap());
+                    }
+                    if let Some(date) = &article.date {
+                        ui.weak(date);
+                    }
+                    if !preview || article.date.is_some() {
+                        ui.add_space(8.0);
+                    }
+                    if youtube {
+                        if let Some(link) = article.video_url() {
+                            if ui.button("Copy video link").clicked() {
+                                ui.ctx().copy_text(link.clone());
+                            }
+                            ui.add(Label::new(link).wrap().selectable(true));
+                        } else {
+                            ui.weak("Fetch this channel again to obtain video links.");
+                        }
+                    } else if article.text.is_empty() {
+                        ui.weak("This feed supplied no article text.");
+                    } else {
+                        let size = if profile { 19.0 } else { 18.0 };
+                        let text = RichText::new(&article.text).size(size);
+                        ui.add(Label::new(text).wrap().selectable(true));
+                    }
+                });
+        } else {
+            ui.label(if youtube {
+                "Select a video to copy its link."
+            } else {
+                "Select an article to read it."
+            });
+        }
     }
 
     fn fetch_status(&mut self, ui: &mut egui::Ui) {
@@ -1657,14 +1658,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_size_survives_restart() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let reader = start(root.path())?;
-        assert_eq!(reader.sidebar_size, SidebarSize::Normal);
-        reader.store.save_sidebar_size(SidebarSize::Large)?;
-        drop(reader);
-        assert_eq!(start(root.path())?.sidebar_size, SidebarSize::Large);
-        Ok(())
+    fn reader_fits_both_panes_or_shows_one() {
+        assert_eq!(headline_width(300.0), None);
+        assert_eq!(headline_width(569.9), None);
+        assert_eq!(headline_width(570.0), Some(190.0));
+        assert_eq!(headline_width(630.0), Some(210.0));
+        assert_eq!(headline_width(1500.0), Some(320.0));
     }
 
     #[test]
