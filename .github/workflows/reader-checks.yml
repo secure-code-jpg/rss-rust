@@ -117,9 +117,10 @@ jobs:
           for k,points in [('equal',22),('minus',20),('shift+equal',22),('KP_Add',24),('KP_Subtract',22),('0',20)]:
               key(k)
               check_size(points)
+          fullscreen=snap()
           x('key','Escape')
           time.sleep(.5)
-          assert changed(after,snap(),(0,0,860,550))
+          assert changed(fullscreen,snap(),(0,0,860,550))
           size(550,320)
           before=snap()
           inspect()

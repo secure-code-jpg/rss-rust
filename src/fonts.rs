@@ -116,9 +116,10 @@ mod tests {
         }
         let ctx = egui::Context::default();
         super::install(&ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let font = egui::FontId::proportional(20.0);
             ui.fonts_mut(|fonts| assert!(fonts.has_glyphs(&font, "中文日本語한국어")));
         });
+        output.textures_delta.clear();
     }
 }
