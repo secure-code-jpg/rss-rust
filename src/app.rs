@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use egui::{Color32, Label, RichText, ScrollArea, TextEdit, TextWrapMode};
@@ -22,7 +22,7 @@ use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::feed::full::Content;
 use crate::render::Painter;
 use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
-use crate::worker::{Client, FeedSource, MAX_ACTIVE};
+use crate::worker::{Client, FeedRequest, FeedSource, MAX_ACTIVE};
 
 const MAX_UNDO: usize = 5;
 
@@ -42,7 +42,6 @@ enum Notification {
     Repaint(Instant),
     Import(Client, Result<Option<Vec<Subscription>>>),
     Export(Result<bool>),
-    FetchProgress(String),
     Fetch(Box<(Client, FetchReport)>),
     Article(Box<(Client, ArticleRequest, Result<Content>)>),
 }
@@ -115,9 +114,35 @@ struct SavedFeed {
     new_count: usize,
 }
 
+struct FetchProgress {
+    stop: AtomicBool,
+    pending: AtomicUsize,
+    total: usize,
+}
+
+impl FetchProgress {
+    fn new(total: usize) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
+            total,
+        }
+    }
+
+    // Keep only the newest count between frames. The final report wakes the
+    // reader itself. Neither atomic publishes any other data.
+    fn record(&self, completed: usize) -> bool {
+        self.pending.swap(completed, Ordering::Relaxed) == 0 && completed < self.total
+    }
+
+    fn take(&self) -> usize {
+        self.pending.swap(0, Ordering::Relaxed)
+    }
+}
+
 struct FetchReport {
     outcomes: Vec<(usize, Url, Result<SavedFeed, FetchProblem>)>,
-    stopped: bool,
+    cancelled: usize,
     evictions: Evictions,
 }
 
@@ -149,43 +174,48 @@ fn refresh(
     let count = subscriptions.len();
     let mut report = FetchReport {
         outcomes: Vec::with_capacity(count),
-        stopped: false,
+        cancelled: 0,
         evictions: Evictions::default(),
     };
     let mut writer = store.cache_writer();
     let mut pending = subscriptions.into_iter();
     let mut active = [const { None }; MAX_ACTIVE];
     loop {
-        let start = if !stop.load(Ordering::Relaxed)
+        let request = if !stop.load(Ordering::Relaxed)
             && let Some(slot) = active.iter().position(Option::is_none)
             && let Some((index, sub)) = pending.next()
         {
-            if !sub.local_access && crate::feed::local_candidate(&sub.url) {
-                report
-                    .outcomes
-                    .push((index, sub.url, Err(FetchProblem::NeedsLocalApproval)));
-                continue;
-            }
-            if let Err(error) = &writer {
+            let problem = if !sub.local_access && crate::feed::local_candidate(&sub.url) {
+                Some(FetchProblem::NeedsLocalApproval)
+            } else if let Err(error) = &writer {
                 let message =
                     crate::feed::clean_title(&format!("Could not open article cache: {error:#}"));
-                report
-                    .outcomes
-                    .push((index, sub.url, Err(FetchProblem::Failed(message))));
+                Some(FetchProblem::Failed(message))
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                report.outcomes.push((index, sub.url, Err(problem)));
+                progress(report.outcomes.len());
                 continue;
             }
             let (_, subscription) = &*active[slot].insert((index, sub));
-            Some((slot, subscription))
+            if count == 1 {
+                FeedRequest::Single(subscription)
+            } else {
+                FeedRequest::Start(slot, subscription)
+            }
         } else if active.iter().any(Option::is_some) {
-            None // Drain the active jobs, including after Stop.
+            FeedRequest::Next // Drain the active jobs, including after Stop.
         } else {
             break;
         };
 
         // The launcher may return an earlier result while accepting new work.
         // Only the original subscription is allowed to select a cache file.
-        let completed = match source.fetch(start) {
-            Ok(None) if start.is_some() => continue,
+        let can_queue = matches!(request, FeedRequest::Start(..));
+        let completed = match source.fetch(request) {
+            Ok(None) if can_queue => continue,
             Ok(None) => Err(anyhow::anyhow!("Missing feed response")),
             Ok(Some(reply)) => active
                 .get_mut(reply.slot)
@@ -206,10 +236,14 @@ fn refresh(
                         Err(FetchProblem::Failed(message.clone())),
                     ));
                 }
-                report.outcomes.extend(
-                    pending.map(|(index, sub)| (index, sub.url, Err(FetchProblem::NotStarted))),
-                );
-                return report;
+                if !stop.load(Ordering::Relaxed) {
+                    report.outcomes.extend(
+                        pending
+                            .by_ref()
+                            .map(|(index, sub)| (index, sub.url, Err(FetchProblem::NotStarted))),
+                    );
+                }
+                break;
             }
         };
         // Finish the cache write before replacing this slot. No reply queue.
@@ -237,7 +271,7 @@ fn refresh(
         report.outcomes.push((index, sub.url, outcome));
         progress(report.outcomes.len());
     }
-    report.stopped = report.outcomes.len() < count;
+    report.cancelled = pending.len();
     report
 }
 
@@ -363,7 +397,7 @@ struct Reader<P = EventLoopProxy<Notification>> {
     undo: VecDeque<Deletion>,
     new_url: String,
     busy: bool,
-    stop_fetch: Option<Arc<AtomicBool>>,
+    fetch_progress: Option<Arc<FetchProgress>>,
     fetch_problems: HashMap<Url, FetchProblem>,
     show_fetch_problems: bool,
     status: Option<String>,
@@ -410,7 +444,7 @@ impl<P> Reader<P> {
             undo: VecDeque::new(),
             new_url: String::new(),
             busy: false,
-            stop_fetch: None,
+            fetch_progress: None,
             fetch_problems: HashMap::new(),
             show_fetch_problems: false,
             status,
@@ -916,11 +950,11 @@ impl<P> Reader<P> {
     fn finish_fetch(&mut self, report: FetchReport) -> String {
         let FetchReport {
             outcomes,
-            stopped,
+            cancelled,
             evictions,
         } = report;
         let mut reload = false;
-        let mut titles = Vec::new();
+        let mut filled_titles = Vec::new();
         let mut updated = 0;
         let mut failed = 0;
         let mut skipped = 0;
@@ -934,8 +968,13 @@ impl<P> Reader<P> {
                         .is_some_and(|i| self.subscriptions[i].url == url);
                     updated += 1;
                     self.fetch_problems.remove(&url);
-                    if !title.is_empty() {
-                        titles.push((index, title));
+                    if !title.is_empty()
+                        && let Some(sub) = self.subscriptions.get_mut(index)
+                        && sub.url == url
+                        && sub.title.is_empty()
+                    {
+                        sub.title = title;
+                        filled_titles.push(index);
                     }
                 }
                 Err(problem) => {
@@ -950,25 +989,29 @@ impl<P> Reader<P> {
             }
         }
         let mut status = format!("Fetched {updated} · Failed {failed}");
-        if skipped > 0 {
+        if skipped == 1 {
+            status.push_str(" · 1 local feed needs approval");
+        } else if skipped > 1 {
             status.push_str(&format!(" · {skipped} local feeds need approval"));
+        }
+        if cancelled > 0 {
+            status.push_str(&format!(" · Stopped · {cancelled} not started"));
         }
         if not_started > 0 {
             status.push_str(&format!(" · {not_started} not started"));
         }
         if self.client.is_none() {
             status.push_str(" · Restart Plain RSS to resume fetching");
-        } else if stopped {
-            status.push_str(" · Stopped");
         }
-        if !titles.is_empty() {
-            let mut feeds = self.subscriptions.clone();
-            for (index, title) in titles {
-                feeds[index].title = title;
+        // Filling empty titles leaves ordering, groups and URLs unchanged.
+        // Roll back just those titles if the atomic replacement failed.
+        if !filled_titles.is_empty()
+            && let Err(error) = self.store.save_subscriptions(&self.subscriptions)
+        {
+            for index in filled_titles {
+                self.subscriptions[index].title = String::new();
             }
-            if let Err(error) = self.apply_subscriptions(feeds) {
-                status.push_str(&format!(" · Could not save feed titles ({error:#})"));
-            }
+            status.push_str(&format!(" · Could not save feed titles ({error:#})"));
         }
         self.reconcile_caches(evictions, reload);
         status
@@ -1032,16 +1075,27 @@ impl Reader {
         };
         let proxy = self.proxy.clone();
         let store = self.store.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        self.stop_fetch = Some(stop.clone());
+        let progress = Arc::new(FetchProgress::new(subscriptions.len()));
+        self.fetch_progress = Some(Arc::clone(&progress));
         self.busy = true;
-        self.status = Some(format!("Fetching {} feeds…", subscriptions.len()));
+        self.status = Some(if progress.total == 1 {
+            "Fetching feed…".into()
+        } else {
+            format!("Fetching {} feeds…", progress.total)
+        });
         std::thread::spawn(move || {
-            let count = subscriptions.len();
-            let report = refresh(&store, subscriptions, &stop, &mut client, |completed| {
-                let progress = format!("Processed {completed}/{count} feeds");
-                let _ = proxy.send_event(Notification::FetchProgress(progress));
-            });
+            let report = refresh(
+                &store,
+                subscriptions,
+                &progress.stop,
+                &mut client,
+                |completed| {
+                    if progress.record(completed) {
+                        let deadline = Instant::now() + Duration::from_millis(50);
+                        let _ = proxy.send_event(Notification::Repaint(deadline));
+                    }
+                },
+            );
             let _ = proxy.send_event(Notification::Fetch(Box::new((client, report))));
         });
     }
@@ -1074,16 +1128,6 @@ impl Reader {
             }
             return;
         }
-        if let Notification::FetchProgress(message) = notification {
-            if self
-                .stop_fetch
-                .as_ref()
-                .is_some_and(|stop| !stop.load(Ordering::Relaxed))
-            {
-                self.status = Some(message);
-            }
-            return;
-        }
         self.busy = false;
         let status = match notification {
             Notification::Import(client, result) => {
@@ -1101,13 +1145,11 @@ impl Reader {
             Notification::Export(Err(error)) => Err(error),
             Notification::Fetch(report) => {
                 let (client, report) = *report;
-                self.stop_fetch = None;
+                self.fetch_progress = None;
                 self.client = client.is_usable().then_some(client);
                 Ok(self.finish_fetch(report))
             }
-            Notification::Repaint(_)
-            | Notification::FetchProgress(_)
-            | Notification::Article(_) => {
+            Notification::Repaint(_) | Notification::Article(_) => {
                 unreachable!()
             }
         };
@@ -1217,16 +1259,16 @@ impl Reader {
                     }
                 });
             });
-            if let Some(stop) = &self.stop_fetch
-                && ui
-                    .add_enabled(
-                        !stop.load(Ordering::Relaxed),
-                        egui::Button::new("Stop after active fetches"),
-                    )
-                    .clicked()
-            {
-                stop.store(true, Ordering::Relaxed);
-                self.status = Some("Finishing active fetches…".to_owned());
+            if let Some(progress) = &self.fetch_progress {
+                if progress.stop.load(Ordering::Relaxed) {
+                    ui.label("Finishing active fetches…");
+                } else if ui.button("Stop after active fetches").clicked() {
+                    progress.stop.store(true, Ordering::Relaxed);
+                }
+                let completed = progress.take();
+                if completed > 0 {
+                    self.status = Some(format!("Processed {completed}/{} feeds", progress.total));
+                }
             }
         });
         if !self.busy
@@ -1979,11 +2021,12 @@ mod tests {
     ) -> FetchReport {
         struct Immediate<F>(F, usize);
         impl<F: FnMut(usize, &Subscription) -> Result<Feed>> FeedSource for Immediate<F> {
-            fn fetch(
-                &mut self,
-                start: Option<(usize, &Subscription)>,
-            ) -> Result<Option<FeedResult>> {
-                let (slot, sub) = start.context("missing test feed")?;
+            fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>> {
+                let (slot, sub) = match request {
+                    FeedRequest::Single(sub) => (0, sub),
+                    FeedRequest::Start(slot, sub) => (slot, sub),
+                    FeedRequest::Next => anyhow::bail!("missing test feed"),
+                };
                 let result = (self.0)(self.1, sub);
                 self.1 += 1;
                 Ok(Some(FeedResult { slot, result }))
@@ -1997,15 +2040,13 @@ mod tests {
     fn refresh_refills_one_slot_then_drains_on_stop() -> Result<()> {
         struct Held(Vec<(usize, u8)>);
         impl FeedSource for Held {
-            fn fetch(
-                &mut self,
-                start: Option<(usize, &Subscription)>,
-            ) -> Result<Option<FeedResult>> {
-                if let Some((slot, sub)) = start {
+            fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>> {
+                if let FeedRequest::Start(slot, sub) = request {
                     ensure!(self.0.len() < 50);
                     self.0.push((slot, sub.title.parse()?));
                     return Ok(None);
                 }
+                ensure!(matches!(request, FeedRequest::Next));
                 let (slot, id) = self.0.pop().context("missing active feed")?;
                 Ok(Some(FeedResult {
                     slot,
@@ -2029,20 +2070,26 @@ mod tests {
             });
         }
         reader.merge(feeds)?;
-        let stop = AtomicBool::new(false);
+        let progress = FetchProgress::new(52);
+        let mut wakes = 0;
         let mut held = Held(Vec::new());
         let report = refresh(
             &reader.store,
             reader.fetch_targets(FetchTarget::All),
-            &stop,
+            &progress.stop,
             &mut held,
             |done| {
+                wakes += usize::from(progress.record(done));
                 if done == 2 {
-                    stop.store(true, Ordering::Relaxed);
+                    assert_eq!(progress.take(), 2);
+                    progress.stop.store(true, Ordering::Relaxed);
                 }
             },
         );
-        assert!(report.stopped && held.0.is_empty());
+        assert!(held.0.is_empty());
+        assert_eq!(report.cancelled, 1);
+        assert_eq!(wakes, 2);
+        assert_eq!(progress.take(), 51);
         assert_eq!(report.outcomes.len(), 51);
         assert_eq!((report.outcomes[0].0, report.outcomes[1].0), (49, 50));
         for (index, url, outcome) in &report.outcomes {
@@ -2052,8 +2099,47 @@ mod tests {
                 format!("Article {index}")
             );
         }
-        reader.finish_fetch(report);
+        let status = reader.finish_fetch(report);
+        assert!(status.contains("Stopped · 1 not started"));
         check_counts(&reader)
+    }
+
+    #[test]
+    fn skipped_and_unwritable_feeds_advance_progress_without_downloading() -> Result<()> {
+        struct NoNetwork;
+        impl FeedSource for NoNetwork {
+            fn fetch(&mut self, _: FeedRequest<'_>) -> Result<Option<FeedResult>> {
+                panic!("unexpected download");
+            }
+            fn abort(&mut self) {
+                panic!("unexpected abort");
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let mut feeds = subscriptions()?;
+        feeds[0].url = store::feed_url("http://127.0.0.1/feed")?;
+        reader.merge(feeds)?;
+        fs::remove_dir(root.path().join("articles"))?;
+        let mut completed = 0;
+        let report = refresh(
+            &reader.store,
+            reader.fetch_targets(FetchTarget::All),
+            &AtomicBool::new(false),
+            &mut NoNetwork,
+            |done| {
+                completed += 1;
+                assert_eq!(done, completed);
+            },
+        );
+        assert_eq!(completed, 2);
+        let status = reader.finish_fetch(report);
+        assert!(status.contains("Failed 1 · 1 local feed needs approval"));
+        let retry = reader.fetch_targets(FetchTarget::Failed);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].0, 1);
+        Ok(())
     }
 
     fn batch(
@@ -2220,7 +2306,7 @@ mod tests {
                 Ok(issue(&[7, 8, 9], 1))
             },
         );
-        assert!(report.stopped);
+        assert_eq!(report.cancelled, 1);
         assert_eq!(report.outcomes.len(), 1);
         // The UI can select a freshly written cache before the result arrives.
         reader.select_feed(0);
@@ -2381,6 +2467,25 @@ mod tests {
         assert!(reader.cache_error.is_some());
         assert_eq!(fs::read(path)?, b"{");
         Ok(())
+    }
+
+    #[test]
+    fn failed_title_save_keeps_cached_articles_and_original_titles() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let mut feeds = subscriptions()?;
+        feeds[1].title = "Custom".into();
+        reader.merge(feeds)?;
+        let report = batch(&reader, FetchTarget::All, |_| issue(&[1], 0));
+        let list = root.path().join("subscriptions.json");
+        fs::rename(&list, root.path().join("held"))?;
+        fs::create_dir(list)?;
+        let status = reader.finish_fetch(report);
+        assert!(status.contains("Could not save feed titles"));
+        assert!(reader.subscriptions[0].title.is_empty());
+        assert_eq!(reader.subscriptions[1].title, "Custom");
+        assert_eq!(reader.cache.new_count(), 1);
+        check_counts(&reader)
     }
 
     #[test]

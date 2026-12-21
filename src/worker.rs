@@ -558,37 +558,54 @@ pub struct FeedResult {
     pub result: Result<feed::Feed>,
 }
 
+pub enum FeedRequest<'a> {
+    Single(&'a store::Subscription),
+    Start(usize, &'a store::Subscription),
+    Next,
+}
+
 pub trait FeedSource {
-    /// Submit one subscription or wait for a result. A submission can also
-    /// return a completed feed, which may belong to a different active slot.
-    fn fetch(&mut self, start: Option<(usize, &store::Subscription)>)
-    -> Result<Option<FeedResult>>;
+    /// Only Start can return a queued acknowledgement or another slot's result.
+    fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>>;
     fn abort(&mut self);
 }
 
+fn feed_request(sub: &store::Subscription, slot: Option<usize>) -> Result<Vec<u8>> {
+    let url = sub.url.as_str().as_bytes();
+    ensure!(url.len() <= store::MAX_URL, "Invalid feed URL length");
+    let mut request = Vec::with_capacity(url.len() + 3);
+    if let Some(slot) = slot {
+        ensure!(slot < MAX_ACTIVE, "Invalid feed slot");
+        request.extend_from_slice(&[START_FEED, u8::try_from(slot)?]);
+    }
+    request
+        .push((u8::from(sub.local_access) * ALLOW_LOCAL) | (u8::from(sub.allow_http) * ALLOW_HTTP));
+    request.extend_from_slice(url);
+    Ok(request)
+}
+
 impl FeedSource for Client {
-    fn fetch(
-        &mut self,
-        start: Option<(usize, &store::Subscription)>,
-    ) -> Result<Option<FeedResult>> {
-        let reply = if let Some((slot, sub)) = start {
-            let url = sub.url.as_str().as_bytes();
-            ensure!(
-                slot < MAX_ACTIVE && url.len() <= store::MAX_URL,
-                "Invalid feed request"
-            );
-            let approvals = (u8::from(sub.local_access) * ALLOW_LOCAL)
-                | (u8::from(sub.allow_http) * ALLOW_HTTP);
-            let mut request = Vec::with_capacity(url.len() + 3);
-            request.extend_from_slice(&[START_FEED, u8::try_from(slot)?, approvals]);
-            request.extend_from_slice(url);
-            let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY + 1)?;
-            if reply == [QUEUED] {
-                return Ok(None);
+    fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>> {
+        let reply = match request {
+            FeedRequest::Single(sub) => {
+                let request = feed_request(sub, None)?;
+                let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY)?;
+                return Ok(Some(FeedResult {
+                    slot: 0,
+                    result: Self::decode_feed(&reply),
+                }));
             }
-            reply
-        } else {
-            self.request(&[NEXT_FEED], SUPERVISOR_TIMEOUT, MAX_FEED_REPLY + 1)?
+            FeedRequest::Start(slot, sub) => {
+                let request = feed_request(sub, Some(slot))?;
+                let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY + 1)?;
+                if reply == [QUEUED] {
+                    return Ok(None);
+                }
+                reply
+            }
+            FeedRequest::Next => {
+                self.request(&[NEXT_FEED], SUPERVISOR_TIMEOUT, MAX_FEED_REPLY + 1)?
+            }
         };
         let (&slot, data) = reply.split_first().context("Missing feed slot")?;
         ensure!(usize::from(slot) < MAX_ACTIVE, "Invalid feed slot");
