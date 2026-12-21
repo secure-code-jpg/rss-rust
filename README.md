@@ -1,12 +1,14 @@
 # Plain RSS
 
-Plain RSS is a small, text-only feed reader for Linux Wayland, with as the target desktop. Add a feed URL or import a subscription list, press **Fetch selected** or **Fetch all**, and select an article to read the text supplied by its feed.
+Plain RSS is a small, text-only feed reader for Linux on Wayland. Add a feed URL or import a subscription list, press **Fetch selected** or **Fetch all**, and select an article to read the text supplied by its feed.
 
 - Reads RSS and Atom. Import merges subscriptions by URL. Import and export use OPML 2.0 XML with either a `.xml` or `.opml` filename. Export contains subscription titles and URLs.
 - To follow public Mastodon posts, paste a profile URL such as `https://mastodon.social/@Mastodon` or its `.rss` URL. Plain RSS uses the profile's RSS endpoint without visiting the profile page. Posts without a headline use a preview in the article list. The reading pane shows the full post once in larger text and keeps any headline supplied by the feed.
 - Follow YouTube channels by adding a channel ID URL (`https://www.youtube.com/channel/UC…`) or its public Atom feed (`https://www.youtube.com/feeds/videos.xml?channel_id=UC…`). The **YouTube** section lists recent uploads with titles, dates and read status. Select a video and press **Copy video link** to paste its canonical HTTPS watch URL into a browser. Fetch selected or Fetch all checks for new uploads using the existing isolated feed workers. No account, API key, browser launch, thumbnails, playback or channel-page scraping is used. Handle URLs (`/@name`) are not resolved. YouTube feeds contain recent uploads rather than a full channel history. Shorts explicitly identified by YouTube's alternate `/shorts/VIDEO_ID` links are excluded automatically; refresh an existing channel to remove those Shorts from its cache. Videos with ordinary watch links are retained, even if their titles contain #shorts. If YouTube does not identify a Short in its feed, the reader cannot reliably distinguish it without extra requests, which it deliberately avoids.
 - Stores subscriptions and up to 60 articles per feed in private app storage with a 64 MiB total article cache. The reader keeps the selected feed in memory and works offline with cached articles.
-- **Fetch selected** updates the current feed. **Fetch all** and **Retry failed** download up to 50 feeds at once, including feeds on the same host. **Stop after active fetches** lets current requests finish and skips the rest. The results list shows which feeds failed and why. Failed fetches leave cached articles available. These actions request only the feed. They never visit article pages or load embedded media. YouTube watch links are constructed from validated video IDs and are never fetched by the reader.
+- **Fetch selected** updates one feed. **Fetch all** and **Retry failed** automatically download up to 50 feeds at once, even on one host. **Retry failed** includes only failed subscriptions. A local feed awaiting approval stays skipped until you allow it and fetch again.
+- Progress counts processed feeds, including failures and skips. **Stop after active fetches** stops starting new jobs. Downloads already in progress finish and save normally. The summary shows how many feeds never started. You can switch feeds while the batch runs.
+- Feed refreshes leave cached articles available on failure. They never visit article pages or load embedded media. YouTube watch links are constructed from validated video IDs and are never fetched by the reader.
 - **Fetch full content** contacts the displayed publisher for the open story and follows permitted public HTTPS redirects. Opening a story by itself makes no request. Refresh older feeds once to populate available links. The button appears only for eligible RSS and Atom stories, excluding Mastodon profiles and YouTube channels.
 - **Show feed text** and **Show full content** switch between versions without downloading again. Only the original feed text and eligible article link are cached. The downloaded text stays in memory for the open story, up to 128 KiB. A notice marks truncated text. If a page needs JavaScript, a login or a subscription, or has no readable HTML, the feed text stays available. No scripts run and no images load.
 - Headlines and the article scroll independently side by side. In a narrow window, select a headline to read the article and use **Back to headlines** to return to the same place in the list.
@@ -79,17 +81,25 @@ The GUI uses a seccomp allowlist for Wayland, the desktop portal, local app stor
 
 Each fetch starts an IPv4 download worker on demand with a shared DNS and HTTP deadline. The worker allows TCP and UDP sockets for the protocols it uses. A redirect may use port 80, port 443, or the original fetch port. Where Landlock supports the rules, the kernel adds port restrictions for feed connections, DNS, and the configured proxy. The downloader reads resolver and certificate configuration before giving up file opens.
 
-The launcher limits concurrent feed jobs to 50 and samples the waiting downloaders' combined anonymous resident memory against a 384 MiB budget. One offline parser runs at a time. The reader writes each result to the original subscription's cache before reusing its slot.
+The launcher limits concurrent feed jobs to 50 and samples the waiting downloaders' combined anonymous resident memory against a 384 MiB budget. This budget excludes shared pages and the foreground worker. One offline parser runs at a time. One cache writer saves each result under the original subscription before reusing its slot. The 64 MiB disk cache limit applies across all feeds. See the [release measurements](BENCHMARKS.md) for timings, CPU use and peak memory.
 
 The supervisor arranges for a separate, offline parser to receive the bounded download and turn it into article records. A separate offline worker also parses OPML bytes read by the GUI. Disposable workers have pipe deadlines, a five-second CPU limit, and at most 192 MiB of additional virtual address space above their startup mappings. The launcher also samples worker resident memory every 50 milliseconds and stops a worker that exceeds 128 MiB. This checks memory used within address space reserved by a preloaded allocator, though a brief spike between samples can pass. A failed or timed-out worker leaves the launcher available for later requests.
 
 Downloads, decompressed feed and article bodies, and normalized XML are each limited to 4 MiB. Feed and OPML parsers work on UTF-8 after decoding the input, reject DTDs and misplaced XML declarations, and limit attributes on each element.
 
-HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback. The app checks destination addresses locally even when a proxy is used. The proxy is trusted to resolve and route its own upstream requests.
+The allocator uses the system allocation ABI. To add GrapheneOS `hardened_malloc`, package its shared library under `/app/lib` and set `LD_PRELOAD` to its path in the Flatpak. The GUI passes that setting to the worker before applying its syscall restrictions.
+
+## Network privacy
+
+Direct requests reveal your outgoing IP address to feed servers, permitted redirect destinations and any publisher you contact with **Fetch full content**. HTTPS protects the contents of the connection. The destination still sees the connecting IP. Opening a cached article makes no network request.
+
+Plain RSS checks destination addresses locally even with a proxy, so your DNS resolver can see the hostnames you request. The proxy is trusted to resolve and route its own upstream requests. Approved local feeds and `NO_PROXY` matches bypass it. Review exported OPML before sharing it because subscription URLs can include private tokens.
+
+HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback.
 
 After HTTPS-first upgrades and on every redirect, Plain RSS selects `HTTPS_PROXY` for HTTPS or `HTTP_PROXY` for HTTP, then falls back to `ALL_PROXY`. If only one proxy is set, it applies to both schemes. Lowercase names work too, with uppercase taking precedence. Only HTTP and HTTPS CONNECT proxies are supported. An empty, invalid, unsupported, or unreachable selected proxy stops the request without a direct retry.
 
-With no proxy configured, requests go directly to the feed. Approved local origins and hosts matching `NO_PROXY` always go direct. Use comma-separated `ureq` patterns such as `example.org,*.example.org` or `*` for all hosts. Redirects must pass the same address and approval checks.
+With no proxy configured, requests go directly to the feed. For `NO_PROXY`, use comma-separated `ureq` patterns such as `example.org,*.example.org` or `*` for all hosts. Redirects must pass the same address and approval checks.
 
 Public feeds entered with an HTTP URL are fetched over HTTPS by default. For a known HTTP-only feed, **Allow HTTP for this feed** opts that subscription into unencrypted requests to its original origin. **Require HTTPS** revokes the exception. HTTP exceptions stay in app storage and are excluded from OPML. The local-feed approval remains separate.
 
@@ -97,6 +107,6 @@ Plain RSS uses IPv4 for its own network connections and queries only IPv4 addres
 
 Private IPv4 feeds, localhost, and names under `.local` or `.home.arpa` require **Allow local feed** on the selected subscription. That approval stays in app storage and never enters exported OPML. Imported or older subscriptions need a fresh approval, and approved local feeds are contacted directly on the approved origin. Exports use owner-only file permissions.
 
-The allocator uses the system allocation ABI. To add GrapheneOS `hardened_malloc`, package its shared library under `/app/lib` and set `LD_PRELOAD` to its path in the Flatpak. The GUI passes that setting to the worker before applying its syscall restrictions.
+## License
 
 Plain RSS is free software licensed under GPL version 3 only. See [LICENSE](LICENSE).
