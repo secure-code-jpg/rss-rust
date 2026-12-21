@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -375,19 +377,21 @@ fn concurrent_feeds_obey_the_limit_and_keep_approvals_separate() -> Result<()> {
         assert_eq!(reply["Feed"]["title"], format!("Feed {slot}"), "{reply}");
 
         if slot == 49 {
-            // Refill the freed slot while the other 49 replies are outstanding.
-            send(&mut input, &start(49, 0))?;
-            let mut reply = frame(&mut output)?;
-            if reply == [u8::MAX] {
-                send(&mut input, &[32])?;
-                reply = frame(&mut output)?;
+            // Neither slot reuse nor a public HTTP exception grants local access.
+            for approval in [0, 4] {
+                send(&mut input, &start(49, approval))?;
+                let mut reply = frame(&mut output)?;
+                if reply == [u8::MAX] {
+                    send(&mut input, &[32])?;
+                    reply = frame(&mut output)?;
+                }
+                let (&id, json) = reply.split_first().context("untagged failure")?;
+                assert_eq!(id, 49);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(json)?["Error"],
+                    "This local feed requires approval"
+                );
             }
-            let (&id, json) = reply.split_first().context("untagged failure")?;
-            assert_eq!(id, 49);
-            assert_eq!(
-                serde_json::from_slice::<Value>(json)?["Error"],
-                "This local feed requires approval"
-            );
         }
     }
     drop(input);

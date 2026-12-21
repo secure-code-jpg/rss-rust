@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 mod app;
 mod articles;
 mod dns;
@@ -5,6 +7,8 @@ mod feed;
 mod fonts;
 mod proxy;
 mod render;
+// Linux syscall wrappers and the pre-exec hook live only in this module.
+#[allow(unsafe_code)]
 mod sandbox;
 mod store;
 mod worker;

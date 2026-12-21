@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -229,4 +231,38 @@ fn parse_response(bytes: &[u8], query: &Packet<'_>) -> io::Result<Vec<IpAddr>> {
         name = alias;
     }
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simple_dns::ResourceRecord;
+
+    #[test]
+    fn dns_reply_must_match_the_original_question() -> anyhow::Result<()> {
+        let name = Name::new("feed.example")?;
+        let mut query = Packet::new_query(17);
+        query.questions.push(Question::new(
+            name.clone(),
+            TYPE::A.into(),
+            CLASS::IN.into(),
+            false,
+        ));
+        let mut reply = query.clone().into_reply();
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        reply.answers.push(ResourceRecord::new(
+            name,
+            CLASS::IN,
+            60,
+            RData::A(ip.into()),
+        ));
+        let bytes = reply.build_bytes_vec()?;
+        assert_eq!(parse_response(&bytes, &query)?, [IpAddr::V4(ip)]);
+        query.set_id(18);
+        assert!(parse_response(&bytes, &query).is_err());
+        query.set_id(17);
+        query.questions[0].qname = Name::new("other.example")?;
+        assert!(parse_response(&bytes, &query).is_err());
+        Ok(())
+    }
 }

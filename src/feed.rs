@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod full;
 
 use std::fmt::Write as _;
