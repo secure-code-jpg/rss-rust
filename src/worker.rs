@@ -675,6 +675,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_headers_can_be_split_but_not_truncated() -> io::Result<()> {
+        let bytes = [0, 0, 0, 1, QUEUED];
+        for split in 1..=4 {
+            let (prefix, rest) = bytes.split_at(split);
+            let mut input = prefix.chain(rest);
+            assert_eq!(read_message(&mut input, 1)?, Some(vec![QUEUED]));
+            assert_eq!(read_message(&mut input, 1)?, None);
+            assert_eq!(
+                read_message(prefix, 1).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn resident_memory_budget_rejects_an_over_budget_sample() -> io::Result<()> {
         let mut status = tempfile::NamedTempFile::new()?;
         writeln!(status, "VmRSS:\t{} kB", WORKER_RSS_LIMIT_KIB + 1)?;
