@@ -9,14 +9,24 @@ use serde_json::Value;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_plain-rss");
 
-fn message(source: &mut impl Read) -> Result<Value> {
+fn frame(source: &mut impl Read) -> Result<Vec<u8>> {
     let mut length = [0; 4];
     source.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length) as usize;
     ensure!(length < 2 * 1024 * 1024, "unexpected worker response");
     let mut bytes = vec![0; length];
     source.read_exact(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
+}
+
+fn message(source: &mut impl Read) -> Result<Value> {
+    Ok(serde_json::from_slice(&frame(source)?)?)
+}
+
+fn send(pipe: &mut impl Write, request: &[u8]) -> Result<()> {
+    pipe.write_all(&u32::try_from(request.len())?.to_be_bytes())?;
+    pipe.write_all(request)?;
+    Ok(())
 }
 
 #[test]
@@ -278,5 +288,113 @@ fn article_requests_cannot_use_feed_permissions() -> Result<()> {
         std::io::ErrorKind::WouldBlock
     );
     ensure!(worker.wait()?.success());
+    Ok(())
+}
+
+// Hold all responses until the same server has received all 50 requests.
+// This proves real overlap without relying on timings or public hosts.
+#[test]
+fn concurrent_feeds_obey_the_limit_and_keep_approvals_separate() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let mut supervisor = Command::new(BINARY)
+        .arg("--fetch-supervisor")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = supervisor.stdin.take().context("missing input")?;
+    let mut output = supervisor.stdout.take().context("missing output")?;
+    assert_eq!(message(&mut output)?, "Ready");
+
+    let start = |slot: u8, approval| {
+        let mut bytes = vec![16, slot, approval];
+        bytes.extend_from_slice(format!("http://{address}/{slot}").as_bytes());
+        bytes
+    };
+    send(&mut input, &start(0, 8))?;
+    assert!(message(&mut output)?["Error"].is_string());
+    for slot in 0..50 {
+        send(&mut input, &start(slot, 1))?;
+        assert_eq!(frame(&mut output)?, [u8::MAX]);
+    }
+    for rejected in [start(50, 1), start(0, 1), vec![2]] {
+        send(&mut input, &rejected)?;
+        assert!(message(&mut output)?["Error"].is_string());
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut connections = [const { None }; 50];
+    for _ in 0..50 {
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut lines = BufReader::new((&stream).take(8192)).lines();
+        let line = lines.next().context("missing request")??;
+        let slot: usize = line
+            .strip_prefix("GET /")
+            .and_then(|path| path.split_once(' '))
+            .context("missing slot")?
+            .0
+            .parse()?;
+        for line in lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        let entry = connections.get_mut(slot).context("unknown feed")?;
+        ensure!(entry.replace(stream).is_none());
+    }
+
+    for slot in (0..50).rev() {
+        let mut stream = connections[slot].take().context("missing feed")?;
+        let body = format!(
+            "<rss version='2.0'><channel><title>Feed {slot}</title><link>http://localhost/</link><description>News</description><item><title>Item</title></item></channel></rss>"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        drop(stream);
+        send(&mut input, &[32])?;
+        let bytes = frame(&mut output)?;
+        let (&id, json) = bytes.split_first().context("untagged reply")?;
+        let reply: Value = serde_json::from_slice(json)?;
+        assert_eq!(usize::from(id), slot);
+        assert_eq!(reply["Feed"]["title"], format!("Feed {slot}"), "{reply}");
+
+        if slot == 49 {
+            // Refill the freed slot while the other 49 replies are outstanding.
+            send(&mut input, &start(49, 0))?;
+            let mut reply = frame(&mut output)?;
+            if reply == [u8::MAX] {
+                send(&mut input, &[32])?;
+                reply = frame(&mut output)?;
+            }
+            let (&id, json) = reply.split_first().context("untagged failure")?;
+            assert_eq!(id, 49);
+            assert_eq!(
+                serde_json::from_slice::<Value>(json)?["Error"],
+                "This local feed requires approval"
+            );
+        }
+    }
+    drop(input);
+    ensure!(supervisor.wait()?.success());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     Ok(())
 }

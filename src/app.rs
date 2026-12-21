@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::feed::full::Content;
 use crate::render::Painter;
 use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
-use crate::worker::Client;
+use crate::worker::{Client, FeedSource, MAX_ACTIVE};
 
 const MAX_UNDO: usize = 5;
 
@@ -137,33 +139,82 @@ impl Evictions {
     }
 }
 
-fn fetch_batch(
+fn refresh(
     store: &Store,
     subscriptions: Vec<(usize, Subscription)>,
     stop: &AtomicBool,
-    mut fetch: impl FnMut(usize, &Subscription) -> Result<crate::feed::Feed, FetchProblem>,
+    source: &mut impl FeedSource,
+    mut progress: impl FnMut(usize),
 ) -> FetchReport {
+    let count = subscriptions.len();
     let mut report = FetchReport {
-        outcomes: Vec::with_capacity(subscriptions.len()),
+        outcomes: Vec::with_capacity(count),
         stopped: false,
         evictions: Evictions::default(),
     };
     let mut writer = store.cache_writer();
-    for (position, (index, sub)) in subscriptions.into_iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            report.stopped = true;
-            break;
-        }
-        let outcome = (|| {
+    let mut pending = subscriptions.into_iter();
+    let mut active = [const { None }; MAX_ACTIVE];
+    loop {
+        let start = if !stop.load(Ordering::Relaxed)
+            && let Some(slot) = active.iter().position(Option::is_none)
+            && let Some((index, sub)) = pending.next()
+        {
             if !sub.local_access && crate::feed::local_candidate(&sub.url) {
-                return Err(FetchProblem::NeedsLocalApproval);
+                report
+                    .outcomes
+                    .push((index, sub.url, Err(FetchProblem::NeedsLocalApproval)));
+                continue;
             }
-            let cache = writer.as_mut().map_err(|error| {
-                FetchProblem::Failed(crate::feed::clean_title(&format!(
-                    "Could not open article cache: {error:#}"
-                )))
-            })?;
-            let feed = fetch(position, &sub)?;
+            if let Err(error) = &writer {
+                let message =
+                    crate::feed::clean_title(&format!("Could not open article cache: {error:#}"));
+                report
+                    .outcomes
+                    .push((index, sub.url, Err(FetchProblem::Failed(message))));
+                continue;
+            }
+            let (_, subscription) = &*active[slot].insert((index, sub));
+            Some((slot, subscription))
+        } else if active.iter().any(Option::is_some) {
+            None // Drain the active jobs, including after Stop.
+        } else {
+            break;
+        };
+
+        // The launcher may return an earlier result while accepting new work.
+        // Only the original subscription is allowed to select a cache file.
+        let completed = match source.fetch(start) {
+            Ok(None) if start.is_some() => continue,
+            Ok(None) => Err(anyhow::anyhow!("Missing feed response")),
+            Ok(Some(reply)) => active
+                .get_mut(reply.slot)
+                .and_then(Option::take)
+                .map(|job| (job, reply.result))
+                .context("Unexpected feed slot"),
+            Err(error) => Err(error),
+        };
+        let ((index, sub), result) = match completed {
+            Ok(completed) => completed,
+            Err(error) => {
+                source.abort();
+                let message = crate::feed::clean_title(&format!("{error:#}"));
+                for (index, sub) in active.into_iter().flatten() {
+                    report.outcomes.push((
+                        index,
+                        sub.url,
+                        Err(FetchProblem::Failed(message.clone())),
+                    ));
+                }
+                report.outcomes.extend(
+                    pending.map(|(index, sub)| (index, sub.url, Err(FetchProblem::NotStarted))),
+                );
+                return report;
+            }
+        };
+        // Finish the cache write before replacing this slot. No reply queue.
+        let outcome = result.map_err(FetchProblem::failed).and_then(|feed| {
+            let cache = writer.as_mut().map_err(|_| FetchProblem::NotStarted)?;
             let title = if sub.title.is_empty() {
                 feed.title.clone()
             } else {
@@ -182,9 +233,11 @@ fn fetch_batch(
                 title,
                 new_count: count,
             })
-        })();
+        });
         report.outcomes.push((index, sub.url, outcome));
+        progress(report.outcomes.len());
     }
+    report.stopped = report.outcomes.len() < count;
     report
 }
 
@@ -985,20 +1038,9 @@ impl Reader {
         self.status = Some(format!("Fetching {} feeds…", subscriptions.len()));
         std::thread::spawn(move || {
             let count = subscriptions.len();
-            let report = fetch_batch(&store, subscriptions, &stop, |position, subscription| {
-                if !client.is_usable() {
-                    return Err(FetchProblem::NotStarted);
-                }
-                let host = subscription.url.host_str().unwrap_or("feed");
-                let progress = format!("Fetching {}/{} · {host}", position + 1, count);
+            let report = refresh(&store, subscriptions, &stop, &mut client, |completed| {
+                let progress = format!("Processed {completed}/{count} feeds");
                 let _ = proxy.send_event(Notification::FetchProgress(progress));
-                client
-                    .fetch(
-                        &subscription.url,
-                        subscription.local_access,
-                        subscription.allow_http,
-                    )
-                    .map_err(FetchProblem::failed)
             });
             let _ = proxy.send_event(Notification::Fetch(Box::new((client, report))));
         });
@@ -1179,12 +1221,12 @@ impl Reader {
                 && ui
                     .add_enabled(
                         !stop.load(Ordering::Relaxed),
-                        egui::Button::new("Stop after current"),
+                        egui::Button::new("Stop after active fetches"),
                     )
                     .clicked()
             {
                 stop.store(true, Ordering::Relaxed);
-                self.status = Some("Stopping after the current feed…".to_owned());
+                self.status = Some("Finishing active fetches…".to_owned());
             }
         });
         if !self.busy
@@ -1835,6 +1877,7 @@ impl ApplicationHandler<Notification> for Desktop {
 mod tests {
     use super::*;
     use crate::feed::{Article, Feed};
+    use crate::worker::FeedResult;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -1926,6 +1969,91 @@ mod tests {
         }
         assert_eq!(reader.new_counts.totals, totals);
         Ok(())
+    }
+
+    fn fetch_batch(
+        store: &Store,
+        subscriptions: Vec<(usize, Subscription)>,
+        stop: &AtomicBool,
+        fetch: impl FnMut(usize, &Subscription) -> Result<Feed>,
+    ) -> FetchReport {
+        struct Immediate<F>(F, usize);
+        impl<F: FnMut(usize, &Subscription) -> Result<Feed>> FeedSource for Immediate<F> {
+            fn fetch(
+                &mut self,
+                start: Option<(usize, &Subscription)>,
+            ) -> Result<Option<FeedResult>> {
+                let (slot, sub) = start.context("missing test feed")?;
+                let result = (self.0)(self.1, sub);
+                self.1 += 1;
+                Ok(Some(FeedResult { slot, result }))
+            }
+            fn abort(&mut self) {}
+        }
+        refresh(store, subscriptions, stop, &mut Immediate(fetch, 0), |_| {})
+    }
+
+    #[test]
+    fn refresh_refills_one_slot_then_drains_on_stop() -> Result<()> {
+        struct Held(Vec<(usize, u8)>);
+        impl FeedSource for Held {
+            fn fetch(
+                &mut self,
+                start: Option<(usize, &Subscription)>,
+            ) -> Result<Option<FeedResult>> {
+                if let Some((slot, sub)) = start {
+                    ensure!(self.0.len() < 50);
+                    self.0.push((slot, sub.title.parse()?));
+                    return Ok(None);
+                }
+                let (slot, id) = self.0.pop().context("missing active feed")?;
+                Ok(Some(FeedResult {
+                    slot,
+                    result: Ok(issue(&[id], 0)),
+                }))
+            }
+            fn abort(&mut self) {
+                panic!("unexpected batch failure");
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let mut feeds = Vec::new();
+        for id in 0..52 {
+            feeds.push(Subscription {
+                title: id.to_string(),
+                url: store::feed_url(&format!("https://example.org/{id}"))?,
+                local_access: false,
+                allow_http: false,
+            });
+        }
+        reader.merge(feeds)?;
+        let stop = AtomicBool::new(false);
+        let mut held = Held(Vec::new());
+        let report = refresh(
+            &reader.store,
+            reader.fetch_targets(FetchTarget::All),
+            &stop,
+            &mut held,
+            |done| {
+                if done == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(report.stopped && held.0.is_empty());
+        assert_eq!(report.outcomes.len(), 51);
+        assert_eq!((report.outcomes[0].0, report.outcomes[1].0), (49, 50));
+        for (index, url, outcome) in &report.outcomes {
+            assert!(outcome.is_ok());
+            assert_eq!(
+                reader.store.load_cache(url)?.articles[0].title,
+                format!("Article {index}")
+            );
+        }
+        reader.finish_fetch(report);
+        check_counts(&reader)
     }
 
     fn batch(
@@ -2059,7 +2187,7 @@ mod tests {
             &AtomicBool::new(false),
             |i, _| {
                 if i == 0 {
-                    Err(FetchProblem::Failed("offline".into()))
+                    Err(anyhow::anyhow!("offline"))
                 } else {
                     Ok(issue(&[3], 1))
                 }

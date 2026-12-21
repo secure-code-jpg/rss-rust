@@ -1,8 +1,12 @@
+#![forbid(unsafe_code)]
+
+mod downloads;
+mod pipe;
+
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{feed, sandbox, store, xml};
+use downloads::Downloads;
+pub use downloads::MAX_ACTIVE;
+use pipe::{Pipe, nonblocking, poll_until, timeout};
 
 const MAX_FEED_REPLY: usize = 2 * 1024 * 1024;
 const MAX_DOWNLOAD: usize = 4 + store::MAX_URL + xml::MAX_BYTES;
@@ -22,6 +29,11 @@ const IMPORT_OPML: u8 = 2;
 const ALLOW_LOCAL: u8 = 1;
 const ALLOW_HTTP: u8 = 4;
 const FETCH_ARTICLE: u8 = 8;
+// START returns QUEUED or one completion. NEXT waits for a completion.
+// A completion begins with a slot in 0..MAX_ACTIVE, never the QUEUED tag.
+const START_FEED: u8 = 16;
+const NEXT_FEED: u8 = 32;
+const QUEUED: u8 = u8::MAX;
 const PARSE_ARTICLE: u8 = 2;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(26);
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(32);
@@ -86,26 +98,25 @@ fn error_frame(error: anyhow::Error) -> Result<Vec<u8>> {
 }
 
 pub fn serve_supervisor() -> Result<()> {
-    let mut launcher = Client::start_role("--worker-launcher")?;
+    let mut launcher = Client::start_role("--worker-launcher", &mut Downloads::default())?;
     sandbox::restrict_supervisor(launcher.child.id())?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     write_message(&mut output, READY)?;
 
     while let Some(request) = read_message(&mut input, MAX_IMPORT_REQUEST)? {
-        let reply_limit = if request[0] == IMPORT_OPML {
-            MAX_IMPORT_REPLY
-        } else {
-            MAX_FEED_REPLY
+        let reply_limit = match request[0] {
+            IMPORT_OPML => MAX_IMPORT_REPLY,
+            START_FEED | NEXT_FEED => MAX_FEED_REPLY + 1,
+            _ => MAX_FEED_REPLY,
         };
-        let response = match launcher.request(
-            &request,
-            SUPERVISOR_TIMEOUT - Duration::from_secs(1),
-            reply_limit,
-        ) {
-            Ok(reply) => reply,
-            Err(error) => error_frame(error)?,
-        };
+        let response = launcher
+            .request(
+                &request,
+                SUPERVISOR_TIMEOUT - Duration::from_secs(1),
+                reply_limit,
+            )
+            .or_else(error_frame)?;
         write_message(&mut output, &response)?;
         if !launcher.is_usable() {
             break;
@@ -116,37 +127,61 @@ pub fn serve_supervisor() -> Result<()> {
 
 pub fn serve_launcher() -> Result<()> {
     sandbox::restrict_launcher()?;
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    write_message(&mut output, READY)?;
+    let input = io::stdin();
+    let output = io::stdout();
+    nonblocking(&input)?;
+    nonblocking(&output)?;
+    let mut downloads = Downloads::default();
+    write_message(Pipe::launcher(&output, &mut downloads, true), READY)?;
 
-    while let Some(request) = read_message(&mut input, MAX_IMPORT_REQUEST)? {
-        // This process only relays bounded frames. The disposable worker parses
-        // feed data and has no access to the GUI's pipes or files.
-        let result = if request[0] == IMPORT_OPML {
-            Client::start_role("--opml-worker")
-                .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT, MAX_IMPORT_REPLY))
-        } else if request.len() <= MAX_FETCH_REQUEST {
-            fetch_and_parse(&request)
-        } else {
-            Err(anyhow::anyhow!("Feed request is too large"))
+    while let Some(request) = read_message(
+        Pipe::launcher(&input, &mut downloads, false),
+        MAX_IMPORT_REQUEST,
+    )? {
+        let mut tag = None;
+        let result = match request[0] {
+            START_FEED | NEXT_FEED => downloads.command(&request).map(|(slot, body)| {
+                tag = Some(slot);
+                body
+            }),
+            _ if !downloads.is_empty() => Err(anyhow::anyhow!("Feed fetches still active")),
+            IMPORT_OPML => Client::start_role("--opml-worker", &mut downloads)
+                .and_then(|mut worker| worker.request(&request, WORKER_TIMEOUT, MAX_IMPORT_REPLY)),
+            _ if request.len() <= MAX_FETCH_REQUEST => fetch_and_parse(&request),
+            _ => Err(anyhow::anyhow!("Feed request is too large")),
         };
-        let response = match result {
-            Ok(frame) => frame,
-            Err(error) => error_frame(error)?,
-        };
-        write_message(&mut output, &response)?;
+        let response = result.or_else(error_frame)?;
+        write_message_parts(
+            Pipe::launcher(&output, &mut downloads, true),
+            &[tag.as_slice(), &response],
+        )?;
     }
     Ok(())
 }
 
 fn fetch_and_parse(request: &[u8]) -> Result<Vec<u8>> {
     let deadline = Instant::now() + WORKER_TIMEOUT;
-    let mut downloaded = Client::start_role("--fetch-worker")?.request(
+    let mut downloads = Downloads::default();
+    let downloaded = Client::start_role("--fetch-worker", &mut downloads)?.exchange(
         request,
-        deadline.saturating_duration_since(Instant::now()),
+        deadline,
         MAX_DOWNLOAD,
+        &mut downloads,
     )?;
+    parse_download(
+        downloaded,
+        request[0] == FETCH_ARTICLE,
+        deadline,
+        &mut downloads,
+    )
+}
+
+fn parse_download(
+    mut downloaded: Vec<u8>,
+    article: bool,
+    deadline: Instant,
+    downloads: &mut Downloads,
+) -> Result<Vec<u8>> {
     // The launcher selects the offline parser mode from the original request.
     // A downloader may only supply the gzip bit.
     if downloaded.first() == Some(&DOWNLOAD_OK) {
@@ -154,17 +189,15 @@ fn fetch_and_parse(request: &[u8]) -> Result<Vec<u8>> {
             downloaded.len() >= 4 && downloaded[1] <= 1,
             "Invalid download header"
         );
-        if request[0] == FETCH_ARTICLE {
+        if article {
             downloaded[1] |= PARSE_ARTICLE;
         }
     }
     match downloaded.split_first() {
-        Some((&DOWNLOAD_OK, payload)) if payload.len() >= 3 => Client::start_role("--feed-parser")?
-            .request(
-                payload,
-                deadline.saturating_duration_since(Instant::now()),
-                MAX_FEED_REPLY,
-            ),
+        Some((&DOWNLOAD_OK, payload)) if payload.len() >= 3 => {
+            let mut parser = Client::start_role("--feed-parser", downloads)?;
+            parser.exchange(payload, deadline, MAX_FEED_REPLY, downloads)
+        }
         Some((&DOWNLOAD_ERROR, error)) if error.len() <= 384 => {
             bail!("{}", feed::clean_title(std::str::from_utf8(error)?))
         }
@@ -296,30 +329,28 @@ pub fn serve_opml_worker() -> Result<()> {
 
 pub struct Client {
     child: Child,
-    input: ChildStdin,
     output: ChildStdout,
     usable: bool,
-    monitor_memory: bool,
+    memory: Option<MemoryMonitor>,
 }
 
 impl Client {
     pub fn start() -> Result<Self> {
-        Self::start_role("--fetch-supervisor")
+        Self::start_role("--fetch-supervisor", &mut Downloads::default())
     }
 
-    fn start_role(role: &str) -> Result<Self> {
+    fn start_role(role: &str, downloads: &mut Downloads) -> Result<Self> {
+        let disposable = matches!(role, "--fetch-worker" | "--feed-parser" | "--opml-worker");
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg(role)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(
-                if matches!(role, "--fetch-worker" | "--feed-parser" | "--opml-worker") {
-                    Stdio::inherit()
-                } else {
-                    Stdio::null()
-                },
-            )
+            .stderr(if disposable {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .env_clear();
         for name in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
             if let Some(value) = std::env::var_os(name) {
@@ -343,53 +374,39 @@ impl Client {
                 }
             }
         }
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: the pre-exec hook makes only async-signal-safe syscalls.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        sandbox::prepare_child(&mut command);
         let mut child = command
             .spawn()
             .context("Starting the isolated fetch worker")?;
-        let input = child.stdin.take().context("Missing worker input pipe")?;
         let output = child.stdout.take().context("Missing worker output pipe")?;
         let mut client = Self {
             child,
-            input,
             output,
             usable: true,
-            monitor_memory: matches!(role, "--fetch-worker" | "--feed-parser" | "--opml-worker"),
+            memory: None,
         };
-        let descriptor = client.input.as_raw_fd();
-        // SAFETY: the pipe descriptor is owned by client and is valid for both calls.
-        let nonblocking = unsafe {
-            let flags = libc::fcntl(descriptor, libc::F_GETFL);
-            flags >= 0 && libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-        };
-        if !nonblocking {
-            return Err(io::Error::last_os_error()).context("Configuring the worker input pipe");
-        }
+        nonblocking(
+            client
+                .child
+                .stdin
+                .as_ref()
+                .context("Missing worker input pipe")?,
+        )?;
+        nonblocking(&client.output)?;
         ensure!(
-            client.receive(Instant::now() + Duration::from_secs(3), READY.len(), None)? == READY,
+            client.receive(
+                Instant::now() + Duration::from_secs(3),
+                READY.len(),
+                downloads
+            )? == READY,
             "Fetch worker did not report sandbox readiness"
         );
+        if disposable {
+            client.memory = Some(MemoryMonitor {
+                status: PathBuf::from(format!("/proc/{}/status", client.child.id())),
+                next_sample: Instant::now(),
+            });
+        }
         Ok(client)
     }
 
@@ -401,16 +418,8 @@ impl Client {
         self.usable
     }
 
-    pub fn fetch(&mut self, url: &Url, local_access: bool, allow_http: bool) -> Result<feed::Feed> {
-        let mut request = Vec::with_capacity(url.as_str().len() + 1);
-        request.push((u8::from(local_access) * ALLOW_LOCAL) | (u8::from(allow_http) * ALLOW_HTTP));
-        request.extend_from_slice(url.as_str().as_bytes());
-        ensure!(
-            request.len() <= MAX_FETCH_REQUEST,
-            "Fetch request is too large"
-        );
-        let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY)?;
-        match serde_json::from_slice::<Reply>(&reply)
+    fn decode_feed(reply: &[u8]) -> Result<feed::Feed> {
+        match serde_json::from_slice::<Reply>(reply)
             .context("Invalid data from the fetch worker")?
         {
             Reply::Feed(feed) => {
@@ -475,39 +484,60 @@ impl Client {
     }
 
     fn request(&mut self, request: &[u8], timeout: Duration, max_reply: usize) -> Result<Vec<u8>> {
+        self.exchange(
+            request,
+            Instant::now() + timeout,
+            max_reply,
+            &mut Downloads::default(),
+        )
+    }
+
+    fn exchange(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        max_reply: usize,
+        downloads: &mut Downloads,
+    ) -> Result<Vec<u8>> {
         ensure!(
             self.usable,
             "Worker service stopped. Restart Plain RSS to use it again."
         );
-        let deadline = Instant::now() + timeout;
-        let mut memory = self.monitor_memory.then(|| MemoryMonitor {
-            status: PathBuf::from(format!("/proc/{}/status", self.child.id())),
-            next_sample: Instant::now(),
-        });
-        let writer = TimedWriter {
-            output: &mut self.input,
-            deadline,
-            memory: memory.as_mut(),
-        };
-        let result = write_message(writer, request)
-            .context("Sending request to the isolated process")
-            .and_then(|()| self.receive(deadline, max_reply, memory.as_mut()));
+        let result = self
+            .send(request, deadline, downloads)
+            .and_then(|()| self.receive(deadline, max_reply, downloads));
         if result.is_err() {
             self.stop();
         }
         result
     }
 
+    fn send(&mut self, request: &[u8], deadline: Instant, downloads: &mut Downloads) -> Result<()> {
+        let writer = Pipe {
+            fd: self
+                .child
+                .stdin
+                .as_ref()
+                .context("Missing worker input pipe")?
+                .as_fd(),
+            deadline: Some(deadline),
+            memory: self.memory.as_mut(),
+            downloads,
+        };
+        write_message(writer, request).context("Sending request to the isolated process")
+    }
+
     fn receive(
         &mut self,
         deadline: Instant,
         maximum: usize,
-        memory: Option<&mut MemoryMonitor>,
+        downloads: &mut Downloads,
     ) -> Result<Vec<u8>> {
-        let source = TimedReader {
-            input: &mut self.output,
-            deadline,
-            memory,
+        let source = Pipe {
+            fd: self.output.as_fd(),
+            deadline: Some(deadline),
+            memory: self.memory.as_mut(),
+            downloads,
         };
         read_message(source, maximum)
             .context("Reading the isolated fetch process")?
@@ -523,54 +553,65 @@ impl Client {
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
+pub struct FeedResult {
+    pub slot: usize,
+    pub result: Result<feed::Feed>,
+}
+
+pub trait FeedSource {
+    /// Submit one subscription or wait for a result. A submission can also
+    /// return a completed feed, which may belong to a different active slot.
+    fn fetch(&mut self, start: Option<(usize, &store::Subscription)>)
+    -> Result<Option<FeedResult>>;
+    fn abort(&mut self);
+}
+
+impl FeedSource for Client {
+    fn fetch(
+        &mut self,
+        start: Option<(usize, &store::Subscription)>,
+    ) -> Result<Option<FeedResult>> {
+        let reply = if let Some((slot, sub)) = start {
+            let url = sub.url.as_str().as_bytes();
+            ensure!(
+                slot < MAX_ACTIVE && url.len() <= store::MAX_URL,
+                "Invalid feed request"
+            );
+            let approvals = (u8::from(sub.local_access) * ALLOW_LOCAL)
+                | (u8::from(sub.allow_http) * ALLOW_HTTP);
+            let mut request = Vec::with_capacity(url.len() + 3);
+            request.extend_from_slice(&[START_FEED, u8::try_from(slot)?, approvals]);
+            request.extend_from_slice(url);
+            let reply = self.request(&request, SUPERVISOR_TIMEOUT, MAX_FEED_REPLY + 1)?;
+            if reply == [QUEUED] {
+                return Ok(None);
+            }
+            reply
+        } else {
+            self.request(&[NEXT_FEED], SUPERVISOR_TIMEOUT, MAX_FEED_REPLY + 1)?
+        };
+        let (&slot, data) = reply.split_first().context("Missing feed slot")?;
+        ensure!(usize::from(slot) < MAX_ACTIVE, "Invalid feed slot");
+        Ok(Some(FeedResult {
+            slot: usize::from(slot),
+            result: Self::decode_feed(data),
+        }))
+    }
+
+    fn abort(&mut self) {
         self.stop();
     }
 }
 
-struct TimedReader<'a> {
-    input: &'a mut ChildStdout,
-    deadline: Instant,
-    memory: Option<&'a mut MemoryMonitor>,
-}
-
-impl Read for TimedReader<'_> {
-    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-        wait_for_pipe(
-            self.input.as_raw_fd(),
-            libc::POLLIN,
-            self.deadline,
-            self.memory.as_deref_mut(),
-        )?;
-        self.input.read(target)
-    }
-}
-
-struct TimedWriter<'a> {
-    output: &'a mut ChildStdin,
-    deadline: Instant,
-    memory: Option<&'a mut MemoryMonitor>,
-}
-
-impl Write for TimedWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        loop {
-            wait_for_pipe(
-                self.output.as_raw_fd(),
-                libc::POLLOUT,
-                self.deadline,
-                self.memory.as_deref_mut(),
-            )?;
-            match self.output.write(bytes) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return result,
-            }
+impl Drop for Client {
+    fn drop(&mut self) {
+        // On orderly shutdown let the supervisor and launcher see EOF and
+        // reap their own children first. Failed exchanges still stop at once.
+        if self.usable && self.memory.is_none() {
+            drop(self.child.stdin.take());
+            pipe::wait_for_close(&self.output);
         }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
+        self.stop();
     }
 }
 
@@ -585,56 +626,30 @@ impl MemoryMonitor {
             return Ok(());
         }
         self.next_sample = now + MEMORY_SAMPLE_INTERVAL;
+        self.usage().map(drop)
+    }
+
+    fn usage(&self) -> io::Result<u64> {
         let status = match std::fs::read_to_string(&self.status) {
             Ok(status) => status,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
         // Exited children can have a status entry without resident pages.
-        let rss = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:"))
-            .and_then(|line| line.split_whitespace().next())
-            .and_then(|value| value.parse::<u64>().ok());
-        if rss.is_some_and(|rss| rss > WORKER_RSS_LIMIT_KIB) {
+        let kib = |field: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        let rss = kib("VmRSS:").unwrap_or(0);
+        if rss > WORKER_RSS_LIMIT_KIB {
             return Err(io::Error::other(
                 "Isolated worker exceeded its resident memory budget",
             ));
         }
-        Ok(())
-    }
-}
-
-fn wait_for_pipe(
-    descriptor: libc::c_int,
-    events: libc::c_short,
-    deadline: Instant,
-    mut memory: Option<&mut MemoryMonitor>,
-) -> io::Result<()> {
-    loop {
-        let now = Instant::now();
-        let mut remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Isolated worker timed out",
-            ));
-        }
-        if let Some(monitor) = memory.as_deref_mut() {
-            monitor.sample(now)?;
-            remaining = remaining.min(monitor.next_sample.saturating_duration_since(now));
-        }
-        let mut poll = libc::pollfd {
-            fd: descriptor,
-            events,
-            revents: 0,
-        };
-        // SAFETY: poll points to a single live pollfd for the duration of the call.
-        match unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int + 1) } {
-            -1 => return Err(io::Error::last_os_error()),
-            0 => continue,
-            _ => return Ok(()),
-        }
+        Ok(kib("RssAnon:").unwrap_or(rss))
     }
 }
 

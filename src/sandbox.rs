@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
+use std::os::unix::process::CommandExt;
 
 use anyhow::{Context, Result, ensure};
 use landlock::{
@@ -524,6 +525,33 @@ fn worker_rules(
     }
 
     Ok(rules)
+}
+
+pub fn prepare_child(command: &mut std::process::Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: the post-fork hook captures only the parent PID and makes
+    // async-signal-safe system calls without allocating or taking locks.
+    // Only standard I/O can survive exec, including when other jobs are active.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 pub fn restrict_launcher() -> Result<()> {

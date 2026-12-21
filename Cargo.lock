@@ -1850,6 +1850,7 @@ dependencies = [
  "libc",
  "quick-xml 0.42.0",
  "rfd",
+ "rustix 1.1.6",
  "seccompiler",
  "serde",
  "serde_json",
