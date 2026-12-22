@@ -16,6 +16,9 @@
   </description>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.0" date="2026-12-22">
+      <description><p>Refresh up to 50 feeds at once and skip downloading unchanged feeds when supported. Fetch full article text on demand, adjust text size and read in full screen.</p></description>
+    </release>
     <release version="0.1.8" date="2026-12-03">
       <description><p>Reduced memory use when fetching feeds and skipped full cache scans for article updates that fit the existing cache file.</p></description>
     </release>

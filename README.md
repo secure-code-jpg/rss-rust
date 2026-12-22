@@ -26,7 +26,7 @@ Plain RSS is a small, text-only feed reader for Linux on Wayland. Add a feed URL
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-0.1.8-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-1.2.0-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
