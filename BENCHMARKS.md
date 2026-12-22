@@ -11,21 +11,52 @@ The maintainer reported successful normal refreshes and responsive interactive
 use with the v1.2.0 Flatpak. The sandbox self-check passed for all five roles.
 Landlock scoped abstract host sockets and SELinux remained enforcing.
 
-| Logical CPUs | Fetch all elapsed | CPU time | Peak cgroup memory | Idle memory before / after |
-|---|---:|---:|---:|---:|
-| 1 | ~5.85 s | 2.681 s | 149.9 MiB | 51.0 / 72.5 MiB |
-| 2 | ~4.47 s | 2.609 s | 159.2 MiB | 51.5 / 68.4 MiB |
+The reader had roughly 40 subscriptions. The maintainer timed each setting
+once using keyboard and mouse input, so the elapsed times are too imprecise
+to estimate a speedup. GPU activity was unreported.
 
-Keep the current limit of two logical CPUs. The second run finished 1.38 s
-sooner with similar total CPU time and a 9.3 MiB higher peak. Each setting
-had one run. Click timing, network conditions and cache state can affect
-the difference. Feed count and GPU activity were unreported.
+| Logical CPUs | Approximate manual interval | CPU time | Peak cgroup memory | Idle memory before / after |
+|---|---:|---:|---:|---:|
+| 1 | ~6 s | 2.681 s | 149.9 MiB | 51.0 / 72.5 MiB |
+| 2 | ~4–5 s | 2.609 s | 159.2 MiB | 51.5 / 68.4 MiB |
 
 The [helper](tools/plain-rss-step7.py) measures the whole app cgroup.
 Its peak includes charged file cache since launch. The headless tests below
 use a different memory metric. The helper showed 0.00% idle CPU in its
 three-second samples. A separate desktop observation showed roughly 60 MB
 and 0.1–0.2% idle CPU. See the [repeat procedure](SECUREBLUE.md#5-compare-one-and-two-logical-cpus).
+
+## Short follow-up with 40 local feeds
+
+A temporary headless release harness used the v1.2.0 refresh code on an AMD
+VM with a two-CPU quota. Each feed served 20 gzip-compressed articles of
+about 2 KiB each. The reader timed the refresh through applying the results,
+including cache writes. Each full-download case ran once against loopback.
+
+| Full download | Logical CPUs | Elapsed |
+|---|---:|---:|
+| HTTP | 2 | 0.31 s |
+| HTTPS, 153 certificates in trust bundle | 1 | 1.70 s |
+| HTTPS, same bundle | 2 | 0.88 s |
+| HTTPS, fixture CA alone | 2 | 0.88 s |
+
+**TLS.** The smaller trust bundle showed no clear gain. The HTTP reference
+helps isolate transport overhead. Keep certificate verification, the TLS
+provider and single-use workers unchanged.
+
+**Memory.** In the two-CPU HTTPS session with the larger bundle, three
+further refreshes each received 40 HTTP 304 responses. Summed idle anonymous
+resident memory for the reader, supervisor and launcher was 2,324 KiB after
+the full refresh, then 2,336, 2,376 and 2,376 KiB. No disposable workers
+remained at these samples. The check preserved read status and cleared New.
+This short run excludes rendering and cannot explain the desktop cgroup
+increase or rule out longer-term growth.
+
+**CPU placement.** Keep up to two logical CPUs from the allowed mask.
+The reader selects the first two permitted IDs. The VM has no Intel hybrid
+cores, and the IDs alone cannot establish whether the maintainer's pair
+shares a physical core or which core types it uses. No Intel-specific
+placement change is justified by these results.
 
 ## HTTPS and cached refreshes
 

@@ -74,7 +74,14 @@ python3 tools/plain-rss-step7.py 2
 
 If practical, repeat three times per setting, alternating the order. Compare median times. Both runs keep the global ceiling of 50 active feed jobs. These are repeat refreshes with a populated cache. A server may still send a full body.
 
-The elapsed time includes your clicks. CPU time covers the app and its workers during the timed interval. Peak memory is the app cgroup's high-water mark since launch, including charged file cache. If cgroup accounting is unavailable, use a stopwatch and your system monitor. Record any missing measurements as unavailable.
+The elapsed time includes your clicks. Treat it as a rough interval. CPU time covers the app and its workers during the timed interval. Peak memory is the app cgroup's high-water mark since launch, including charged file cache. At idle, `anon` covers anonymous memory such as the heap and `file` includes file cache and shared memory. Other charges, including kernel memory, also count toward the total. If cgroup accounting is unavailable, use a stopwatch and your system monitor. Record any missing measurements as unavailable.
+
+To see where the selected CPUs sit on a hybrid Intel machine, compare the logical IDs printed by the helper with the kernel lists below. This optional check makes no requests. Some kernels omit the core type lists. CPUs with the same socket and core share a physical core.
+
+```bash
+lscpu -e=CPU,SOCKET,CORE,ONLINE
+grep -H . /sys/bus/event_source/devices/cpu_{core,atom}/cpus 2>/dev/null
+```
 
 ## 6. Check normal use and report
 

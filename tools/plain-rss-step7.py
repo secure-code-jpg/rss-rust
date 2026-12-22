@@ -47,6 +47,15 @@ def idle(group):
     time.sleep(3)
     percent = 100 * (cpu(group) - before) / (time.monotonic() - start)
     print(f"Idle CPU {percent:.2f}% of one CPU, memory {memory(group, 'memory.current'):.1f} MiB")
+    # memory.current also includes file cache and kernel allocations.
+    try:
+        stats = (group / "memory.stat").read_text().splitlines()
+    except OSError:
+        return
+    for line in stats:
+        if line.startswith(("anon ", "file ")):
+            name, size = line.split()
+            print(f"  {name} {int(size) / 1048576:.1f} MiB")
 
 
 def main():
@@ -77,7 +86,7 @@ def main():
     input("When the fetch finishes, press Enter here. ")
     elapsed = time.monotonic() - start
     used = cpu(group) - before
-    print(f"{count} CPU(s) | elapsed ~{elapsed:.2f} s | CPU {used:.3f} s")
+    print(f"{count} CPU(s) | manual interval ~{elapsed:.1f} s | CPU {used:.3f} s")
     peak = group / "memory.peak"
     if peak.exists():
         print(f"Peak cgroup memory since launch {memory(group, 'memory.peak'):.1f} MiB")
