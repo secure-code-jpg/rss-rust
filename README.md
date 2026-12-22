@@ -34,6 +34,8 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
 
 ## Build your own Flatpak on Fedora
 
+For Secureblue with an existing SDK, follow the [build and hardware test guide](SECUREBLUE.md).
+
 1. Use Cargo and Rust 1.95 or newer. On conventional Fedora, install any missing build tools with the following command. On Secureblue or Fedora Atomic with the tools already installed, skip this step.
 
    ```sh
