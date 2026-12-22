@@ -17,7 +17,7 @@ mod xml;
 const APP_ID: &str = "local.plainrss.Reader";
 
 fn main() -> anyhow::Result<()> {
-    sandbox::pin_to_one_cpu()?;
+    sandbox::limit_cpus()?;
     match std::env::args_os()
         .nth(1)
         .as_deref()

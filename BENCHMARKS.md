@@ -5,12 +5,62 @@ A quick response can free a slot before the reader reaches the limit. The
 single-host test in `tests/isolation.rs` holds 50 requests open at once and
 checks that the launcher rejects an extra job.
 
-## Method
+## HTTPS and cached refreshes
+
+The headless release test refreshed 30 approved loopback HTTPS feeds with
+20 articles each. Each run reopened a populated disk cache, checked article
+identity and read status, and confirmed that New flags cleared. The server
+returned gzip bodies on full requests and HTTP 304 for matching ETags.
+The limit was 50 throughout. Timing included scheduling, downloading,
+parsing where needed, cache writes and applying the results.
+
+These are medians of five runs per case in shuffled order on an AMD Linux VM
+with a two-CPU quota. CPU time includes process startup and shutdown. Peak
+anonymous memory sums the process group at roughly 12 ms intervals and can
+miss short peaks. The earlier build used the fetch path at `a8b9a4d`.
+
+| Text per article | Build | Logical CPUs | Elapsed | Total CPU | Peak anonymous RAM | Body bytes |
+|---|---|---:|---:|---:|---:|---:|
+| 2 KiB | Earlier | 1 | 1.380 s | 1.364 s | 12.6 MiB | 302,866 |
+| 2 KiB | Conditional | 1 | 1.251 s | 1.261 s | 12.3 MiB | 0 |
+| 2 KiB | Conditional | 2 | 0.780 s | 1.409 s | 12.6 MiB | 0 |
+| 10 KiB | Earlier | 1 | 1.398 s | 1.418 s | 12.9 MiB | 1,387,976 |
+| 10 KiB | Conditional | 1 | 1.267 s | 1.281 s | 12.3 MiB | 0 |
+| 10 KiB | Conditional | 2 | 0.705 s | 1.298 s | 13.0 MiB | 0 |
+
+Most elapsed time savings came from letting isolated workers run on two
+logical CPUs. CPU time rose about 3% for the smaller workload and fell
+about 8% for the larger one. All 30 unchanged feeds avoided body transfers.
+A separate mixed run for each size returned 10 full bodies and 20 HTTP 304
+responses. Headers, the TLS handshake and the cost of starting a disposable
+downloader still apply to every HTTPS feed. Local results exclude public
+network latency, the Wayland window and the maintainer's Intel hardware.
+
+### Full downloads
+
+The release supervisor also fetched all 30 bodies with 2 KiB articles,
+without the reader or disk cache. Each timing ends at the last parsed reply.
+The ceiling was 50. Immediate results use five runs and delayed results use
+three.
+
+| Local server | Earlier | Updated |
+|---|---:|---:|
+| HTTP | 0.181 s | 0.154 s |
+| HTTPS | 1.220 s | 0.686 s |
+| HTTPS with 80 ms delay | 1.341 s | 0.772 s |
+
+With one job at a time the updated build took 3.802 s on delayed HTTPS.
+Across 25 independent processes the median HTTPS downloader used 36.6 ms
+of CPU, close to the earlier 37.0 ms. The batch gains come from overlapping
+work. The TLS provider, certificate checks and single-use workers remain
+in place.
+
+## Earlier HTTP benchmark method
 
 The table columns are upper bounds on outstanding jobs in a local test client.
 There is no concurrency setting in the app. Each cell is the median of three
 50-feed batches in randomized order, using the same locked release binary on
-x86-64 Linux with a two-CPU quota. Plain RSS pins its processes to a single
+x86-64 Linux with a two-CPU quota. That build pinned its processes to a single
 logical CPU. All 3,600 responses matched the expected article and slot.
 
 The client starts a fresh `plain-rss --fetch-supervisor` per batch, sends

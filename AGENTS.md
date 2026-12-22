@@ -46,10 +46,14 @@ and next decision with the maintainer so they can steer the next step.
    - Run `flatpak run local.plainrss.Reader --check-sandbox`. Record the build,
      CPU, Intel graphics model, RAM and sandbox result.
    - Spend about 10 minutes reading and switching feeds during **Fetch all**.
-     Time a full refresh with the usual subscriptions. Try **Stop after active
-     fetches** on a second run and **Retry failed** if any feeds fail.
-   - Compare idle and peak CPU, total app and worker RAM, and GPU activity
-     where available. Check that active fetches finish after Stop, idle usage
-     settles, and cached articles and read status survive a restart.
+     Time a full refresh with the usual subscriptions, including HTTPS feeds.
+     Repeat with the same feeds after restarting to check the warm cache.
+     Try **Stop after active fetches** on another run and **Retry failed**
+     if any feeds fail.
+   - Compare elapsed time, total CPU time and peak app plus worker RAM
+     with one and two permitted logical CPUs. Record idle CPU and GPU
+     activity where available. Check that active fetches finish after Stop,
+     idle usage settles, and cached articles and read status survive
+     a restart.
    - Report the feed count, timings, any freezes or crashes and how to repeat
      them. Keep private feed URLs and tokens out of reports.

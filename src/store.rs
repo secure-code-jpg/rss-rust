@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::articles::CachedFeed;
-use crate::feed::{Feed, clean_title, profile_feed_url};
+#[cfg(test)]
+use crate::feed::Feed;
+use crate::feed::{Update, Validator, clean_title, profile_feed_url};
 use crate::{worker::Client, xml};
 
 pub const MAX_FEEDS: usize = 1_000;
@@ -493,6 +495,12 @@ impl Store {
         Ok(Some((feed, stamp)))
     }
 
+    // Retain only the condition and file identity for an in-flight request.
+    pub fn condition(&self, url: &Url) -> Option<(Validator, CacheStamp)> {
+        let (feed, stamp) = Self::read_cache_file(&self.article_path(url)).ok()??;
+        Some((feed.validator?, stamp))
+    }
+
     pub fn cache_writer(&self) -> Result<CacheWriter<'_>> {
         let mut files = Vec::new();
         let mut bytes = 0u64;
@@ -693,22 +701,41 @@ struct Eviction {
 impl CacheWriter<'_> {
     #[cfg(test)]
     pub fn save_feed(&mut self, url: &Url, feed: Feed) -> Result<()> {
-        self.save_feed_with_evictions(url, feed, |_| {}).map(drop)
+        self.save_feed_with_evictions(url, Update::Fresh(feed, None), None, |_| {})
+            .map(drop)
     }
 
-    /// Return the saved new-article count. Report each committed eviction
+    /// None means the cache changed while a conditional fetch was in flight.
+    /// Retry once without a validator. Report each committed eviction
     /// immediately, even if a later rename fails and the save returns an error.
     pub fn save_feed_with_evictions(
         &mut self,
         url: &Url,
-        feed: Feed,
+        update: Update,
+        expected: Option<CacheStamp>,
         evicted: impl FnMut(&Path),
-    ) -> Result<usize> {
+    ) -> Result<Option<(usize, String)>> {
         let (mut cached, stamp) = self.store.load_selection(url)?;
-        cached.refresh(feed);
+        match update {
+            Update::Fresh(feed, validator) => {
+                cached.refresh(feed);
+                if !cached.articles.is_empty() {
+                    cached.validator = validator;
+                }
+            }
+            Update::Unchanged => {
+                ensure!(expected.is_some(), "Unexpected unchanged feed");
+                if stamp != expected || cached.articles.is_empty() || cached.validator.is_none() {
+                    self.needs_rescan = true;
+                    return Ok(None);
+                }
+                cached.unchanged();
+            }
+        }
         let data = cache_bytes(&cached)?;
         let count = cached.new_count();
         let protected = cached.has_history() && cached.articles.is_empty();
+        let title = std::mem::take(&mut cached.title);
         drop(cached);
         let saved = self.save_cache_data(self.store.article_path(url), stamp, &data, evicted)?;
         if protected
@@ -721,7 +748,7 @@ impl CacheWriter<'_> {
                 self.needs_rescan = true;
             }
         }
-        Ok(count)
+        Ok(Some((count, title)))
     }
 
     fn destination(&self, path: &Path) -> Option<usize> {
@@ -835,6 +862,7 @@ impl CacheWriter<'_> {
                     *protected = Some(original);
                     continue;
                 }
+                feed.validator = None;
                 feed.articles.clear();
                 scratch.clear();
                 serde_json::to_writer(&mut *scratch, &feed)?;
@@ -884,6 +912,7 @@ impl CacheWriter<'_> {
                 let (mut feed, stamp) =
                     Store::read_cache_file(path)?.context("Eviction candidate disappeared")?;
                 ensure!(stamp == entry.original, "Eviction candidate changed");
+                feed.validator = None;
                 feed.articles.clear();
                 scratch.clear();
                 serde_json::to_writer(&mut *scratch, &feed)?;
@@ -1568,10 +1597,13 @@ mod tests {
             let url = feed_url(&format!("https://new.example/{i}"))?;
             let old = feed_url(&format!("https://old.example/{i}"))?;
             let mut evicted = Vec::new();
-            let count = writer.save_feed_with_evictions(&url, numbered_feed(0..1), |path| {
-                evicted.push(path.to_owned())
-            })?;
-            assert_eq!(count, 1);
+            let count = writer.save_feed_with_evictions(
+                &url,
+                Update::Fresh(numbered_feed(0..1), None),
+                None,
+                |path| evicted.push(path.to_owned()),
+            )?;
+            assert_eq!(count.map(|v| v.0), Some(1));
             assert_eq!(evicted, [store.article_path(&old)]);
             assert_eq!(writer.inspections, 101 + i + 1);
             assert_eq!(writer.bytes, MAX_ARTICLE_CACHE);

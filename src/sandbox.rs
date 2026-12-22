@@ -37,29 +37,20 @@ fn install(
     apply_filter(&program).context("installing the seccomp filter")
 }
 
-pub fn pin_to_one_cpu() -> Result<()> {
-    let mut available = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
-    let size = std::mem::size_of::<libc::cpu_set_t>();
-    // SAFETY: available points to a suitably sized CPU set for the current thread.
-    if unsafe { libc::sched_getaffinity(0, size, available.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error()).context("reading CPU affinity");
-    }
-    // SAFETY: sched_getaffinity succeeded and initialized the whole zeroed mask.
-    let available = unsafe { available.assume_init() };
-    let cpu = (0..libc::CPU_SETSIZE as usize)
-        .find(|&cpu| {
-            // SAFETY: the CPU index is bounded by the CPU set's size.
-            unsafe { libc::CPU_ISSET(cpu, &available) }
-        })
-        .context("No logical CPU is available")?;
-    let mut selected = available;
-    // SAFETY: selected is a valid CPU set and cpu is within its bounds.
-    unsafe {
-        libc::CPU_ZERO(&mut selected);
-        libc::CPU_SET(cpu, &mut selected);
-        if libc::sched_setaffinity(0, size, &selected) != 0 {
-            return Err(io::Error::last_os_error()).context("pinning to one logical CPU");
+pub fn limit_cpus() -> Result<()> {
+    use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+
+    let allowed = sched_getaffinity(None).context("reading CPU affinity")?;
+    // Workers inherit this mask. Never widen a narrower host restriction.
+    if allowed.count() > 2 {
+        let mut selected = CpuSet::new();
+        for cpu in (0..CpuSet::MAX_CPU)
+            .filter(|&cpu| allowed.is_set(cpu))
+            .take(2)
+        {
+            selected.set(cpu);
         }
+        sched_setaffinity(None, &selected).context("limiting CPU affinity")?;
     }
     Ok(())
 }

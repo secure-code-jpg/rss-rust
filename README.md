@@ -8,6 +8,7 @@ Plain RSS is a small, text-only feed reader for Linux on Wayland. Add a feed URL
 - Stores subscriptions and up to 60 articles per feed in private app storage with a 64 MiB total article cache. The reader keeps the selected feed in memory and works offline with cached articles.
 - **Fetch selected** updates one feed. **Fetch all** and **Retry failed** automatically download up to 50 feeds at once, even on one host. **Retry failed** includes only failed subscriptions. A local feed awaiting approval stays skipped until you allow it and fetch again.
 - Progress counts processed feeds, including failures and skips. **Stop after active fetches** stops starting new jobs. Downloads already in progress finish and save normally. The summary shows how many feeds never started. You can switch feeds while the batch runs.
+- On repeat refreshes, a feed server can return **304 Not Modified**. Plain RSS skips downloading and parsing the body, keeps read status, and changes **New** items to **Unread**. If the cached copy was evicted during the request, the reader retries once with a full download unless you pressed Stop.
 - Feed refreshes leave cached articles available on failure. They never visit article pages or load embedded media. YouTube watch links are constructed from validated video IDs and are never fetched by the reader.
 - **Fetch full content** contacts the displayed publisher for the open story and follows permitted public HTTPS redirects. Opening a story by itself makes no request. Refresh older feeds once to populate available links. The button appears only for eligible RSS and Atom stories, excluding Mastodon profiles and YouTube channels.
 - **Show feed text** and **Show full content** switch between versions without downloading again. Only the original feed text and eligible article link are cached. The downloaded text stays in memory for the open story, up to 128 KiB. A notice marks truncated text. If a page needs JavaScript, a login or a subscription, or has no readable HTML, the feed text stays available. No scripts run and no images load.
@@ -75,7 +76,7 @@ For a native build, run `cargo build --release --locked` and launch in a Wayland
 
 ## Isolation and resources
 
-The Flatpak asks for network access and a Wayland socket. File access is granted through the system picker for the selected files. The app uses shared-memory software rendering, redraws on demand, and pins its processes and threads to the same logical CPU permitted by Linux.
+The Flatpak asks for network access and a Wayland socket. File access is granted through the system picker for the selected files. The app uses shared-memory software rendering, redraws on demand, and uses up to two logical CPUs from the set Linux permits. A one-CPU restriction stays in effect.
 
 The GUI uses a seccomp allowlist for Wayland, the desktop portal, local app storage, and its thread runtime. It can create Unix sockets for desktop IPC. A separate supervisor relays bounded requests with networking, file opens, and process creation blocked. It starts a trusted launcher before installing its filter. The launcher uses a seccomp allowlist inherited by its workers. It retains read-only configuration access, process startup and cleanup, and the IPv4 socket operations required during downloads. Run `--check-sandbox` to check the policies. Landlock can also restrict the GUI's use of abstract Unix sockets on supported kernels.
 
@@ -94,6 +95,8 @@ The allocator uses the system allocation ABI. To add GrapheneOS `hardened_malloc
 Direct requests reveal your outgoing IP address to feed servers, permitted redirect destinations and any publisher you contact with **Fetch full content**. HTTPS protects the contents of the connection. The destination still sees the connecting IP. Opening a cached article makes no network request.
 
 Plain RSS checks destination addresses locally even with a proxy, so your DNS resolver can see the hostnames you request. The proxy is trusted to resolve and route its own upstream requests. Approved local feeds and `NO_PROXY` matches bypass it. Review exported OPML before sharing it because subscription URLs can include private tokens.
+
+Plain RSS saves a bounded ETag or Last-Modified value with the feed cache when available. A server can use an ETag to recognize repeat visits. The reader returns the value only for the same subscription and exact destination URL, including its query. It checks redirects independently. Removing the cache clears the value. OPML exports exclude it.
 
 HTTPS verifies certificates and refuses HTTP downgrade redirects, including after an HTTP feed upgrades to HTTPS. HTTPS trusts the readable `SSL_CERT_FILE` or system CA bundle, with Mozilla roots as a fallback.
 

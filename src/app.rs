@@ -180,10 +180,12 @@ fn refresh(
     let mut writer = store.cache_writer();
     let mut pending = subscriptions.into_iter();
     let mut active = [const { None }; MAX_ACTIVE];
+    let mut retry = None;
     loop {
+        let unconditional = retry.is_some();
         let request = if !stop.load(Ordering::Relaxed)
             && let Some(slot) = active.iter().position(Option::is_none)
-            && let Some((index, sub)) = pending.next()
+            && let Some((index, sub)) = retry.take().or_else(|| pending.next())
         {
             let problem = if !sub.local_access && crate::feed::local_candidate(&sub.url) {
                 Some(FetchProblem::NeedsLocalApproval)
@@ -199,11 +201,22 @@ fn refresh(
                 progress(report.outcomes.len());
                 continue;
             }
-            let (_, subscription) = &*active[slot].insert((index, sub));
-            if count == 1 {
-                FeedRequest::Single(subscription)
+            let condition = if unconditional {
+                None
             } else {
-                FeedRequest::Start(slot, subscription)
+                store.condition(&sub.url)
+            };
+            // Stop may have been pressed while checking the disk cache.
+            if stop.load(Ordering::Relaxed) {
+                report.cancelled += 1;
+                continue;
+            }
+            let (_, subscription, condition) = &*active[slot].insert((index, sub, condition));
+            let validator = condition.as_ref().map(|(value, _)| value);
+            if count == 1 {
+                FeedRequest::Single(subscription, validator)
+            } else {
+                FeedRequest::Start(slot, subscription, validator)
             }
         } else if active.iter().any(Option::is_some) {
             FeedRequest::Next // Drain the active jobs, including after Stop.
@@ -224,12 +237,12 @@ fn refresh(
                 .context("Unexpected feed slot"),
             Err(error) => Err(error),
         };
-        let ((index, sub), result) = match completed {
+        let ((index, sub, condition), result) = match completed {
             Ok(completed) => completed,
             Err(error) => {
                 source.abort();
                 let message = crate::feed::clean_title(&format!("{error:#}"));
-                for (index, sub) in active.into_iter().flatten() {
+                for (index, sub, _) in active.into_iter().flatten() {
                     report.outcomes.push((
                         index,
                         sub.url,
@@ -247,31 +260,48 @@ fn refresh(
             }
         };
         // Finish the cache write before replacing this slot. No reply queue.
-        let outcome = result.map_err(FetchProblem::failed).and_then(|feed| {
+        let saved = result.map_err(FetchProblem::failed).and_then(|update| {
             let cache = writer.as_mut().map_err(|_| FetchProblem::NotStarted)?;
-            let title = if sub.title.is_empty() {
-                feed.title.clone()
-            } else {
-                String::new()
-            };
-            let count = cache
-                .save_feed_with_evictions(&sub.url, feed, |path| {
-                    report.evictions.record(path);
-                })
-                .map_err(FetchProblem::failed)?;
-            // The same feed can be evicted and later repopulated in this batch.
-            if !report.evictions.files.is_empty() {
-                report.evictions.files.remove(&store.article_path(&sub.url));
-            }
-            Ok(SavedFeed {
-                title,
-                new_count: count,
-            })
+            cache
+                .save_feed_with_evictions(
+                    &sub.url,
+                    update,
+                    condition.map(|(_, stamp)| stamp),
+                    |path| {
+                        report.evictions.record(path);
+                    },
+                )
+                .map_err(FetchProblem::failed)
         });
+        let outcome = match saved {
+            Ok(None) => {
+                if stop.load(Ordering::Relaxed) {
+                    report.cancelled += 1;
+                } else {
+                    retry = Some((index, sub));
+                }
+                continue;
+            }
+            Err(error) => Err(error),
+            Ok(Some((count, title))) => {
+                // The same feed can be evicted and later repopulated in this batch.
+                if !report.evictions.files.is_empty() {
+                    report.evictions.files.remove(&store.article_path(&sub.url));
+                }
+                Ok(SavedFeed {
+                    title: if sub.title.is_empty() {
+                        title
+                    } else {
+                        String::new()
+                    },
+                    new_count: count,
+                })
+            }
+        };
         report.outcomes.push((index, sub.url, outcome));
         progress(report.outcomes.len());
     }
-    report.cancelled = pending.len();
+    report.cancelled += pending.len() + usize::from(retry.is_some());
     report
 }
 
@@ -2023,11 +2053,12 @@ mod tests {
         impl<F: FnMut(usize, &Subscription) -> Result<Feed>> FeedSource for Immediate<F> {
             fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>> {
                 let (slot, sub) = match request {
-                    FeedRequest::Single(sub) => (0, sub),
-                    FeedRequest::Start(slot, sub) => (slot, sub),
+                    FeedRequest::Single(sub, _) => (0, sub),
+                    FeedRequest::Start(slot, sub, _) => (slot, sub),
                     FeedRequest::Next => anyhow::bail!("missing test feed"),
                 };
-                let result = (self.0)(self.1, sub);
+                let result =
+                    (self.0)(self.1, sub).map(|feed| crate::feed::Update::Fresh(feed, None));
                 self.1 += 1;
                 Ok(Some(FeedResult { slot, result }))
             }
@@ -2037,11 +2068,86 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_feed_keeps_read_status_and_retries_once_after_eviction() -> Result<()> {
+        use crate::feed::{Update, Validator};
+
+        struct Server<'a> {
+            store: &'a Store,
+            requests: usize,
+        }
+        impl FeedSource for Server<'_> {
+            fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>> {
+                let FeedRequest::Single(sub, validator) = request else {
+                    anyhow::bail!("expected single feed")
+                };
+                self.requests += 1;
+                let update = match self.requests {
+                    1 | 4 => {
+                        ensure!(validator.is_none());
+                        let mut headers = ureq::http::HeaderMap::new();
+                        headers.insert("etag", r#""v1""#.parse()?);
+                        Update::Fresh(
+                            issue(&[1, 2], 0),
+                            Validator::from_headers(&sub.url, &sub.url, &headers),
+                        )
+                    }
+                    2 | 3 => {
+                        ensure!(validator.is_some());
+                        if self.requests == 3 {
+                            let mut compact = self.store.load_cache(&sub.url)?;
+                            compact.articles.clear();
+                            compact.validator = None;
+                            self.store.save_cache(&sub.url, &compact)?;
+                        }
+                        Update::Unchanged
+                    }
+                    _ => anyhow::bail!("unexpected retry"),
+                };
+                Ok(Some(FeedResult {
+                    slot: 0,
+                    result: Ok(update),
+                }))
+            }
+            fn abort(&mut self) {}
+        }
+
+        let root = tempfile::tempdir()?;
+        let store = Store::open_in(root.path().to_owned())?;
+        let sub = subscriptions()?.remove(0);
+        let mut server = Server {
+            store: &store,
+            requests: 0,
+        };
+        for pass in 0..3 {
+            let mut progress = Vec::new();
+            let report = refresh(
+                &store,
+                vec![(0, sub.clone())],
+                &AtomicBool::new(false),
+                &mut server,
+                |n| progress.push(n),
+            );
+            assert_eq!(progress, [1]);
+            assert!(report.outcomes[0].2.is_ok());
+            let mut cached = store.load_cache(&sub.url)?;
+            if pass == 0 {
+                assert_eq!(cached.new_count(), 2);
+                cached.mark_read(0, true, |feed| store.save_cache(&sub.url, feed))?;
+            } else {
+                assert!(matches!(cached.status(0), Status::Read));
+                assert!(matches!(cached.status(1), Status::Unread));
+            }
+        }
+        assert_eq!(server.requests, 4);
+        Ok(())
+    }
+
+    #[test]
     fn refresh_refills_one_slot_then_drains_on_stop() -> Result<()> {
         struct Held(Vec<(usize, u8)>);
         impl FeedSource for Held {
             fn fetch(&mut self, request: FeedRequest<'_>) -> Result<Option<FeedResult>> {
-                if let FeedRequest::Start(slot, sub) = request {
+                if let FeedRequest::Start(slot, sub, _) = request {
                     ensure!(self.0.len() < 50);
                     self.0.push((slot, sub.title.parse()?));
                     return Ok(None);
@@ -2050,7 +2156,7 @@ mod tests {
                 let (slot, id) = self.0.pop().context("missing active feed")?;
                 Ok(Some(FeedResult {
                     slot,
-                    result: Ok(issue(&[id], 0)),
+                    result: Ok(crate::feed::Update::Fresh(issue(&[id], 0), None)),
                 }))
             }
             fn abort(&mut self) {

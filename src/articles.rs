@@ -24,7 +24,9 @@ pub enum Status {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedFeed {
-    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) validator: Option<crate::feed::Validator>,
+    pub(crate) title: String,
     pub articles: Vec<Article>,
     #[serde(default)]
     generation: u64,
@@ -58,6 +60,7 @@ impl CachedFeed {
     }
 
     pub fn migrate(&mut self) {
+        let original_len = self.articles.len();
         let mut ids = BTreeSet::new();
         self.articles.retain_mut(|article| {
             if article.id.is_empty() {
@@ -65,6 +68,12 @@ impl CachedFeed {
             }
             !self.deleted.contains(&article.id) && ids.insert(article.id.clone())
         });
+        if self.articles.is_empty()
+            || self.articles.len() != original_len
+            || self.validator.as_ref().is_some_and(|v| !v.valid())
+        {
+            self.validator = None;
+        }
         for article in &self.articles {
             self.history.entry(article.id.clone()).or_default();
         }
@@ -72,6 +81,7 @@ impl CachedFeed {
     }
 
     pub fn refresh(&mut self, feed: Feed) {
+        self.validator = None;
         self.title = feed.title;
         self.generation = self.generation.saturating_add(1);
         let mut ids = BTreeSet::new();
@@ -103,6 +113,16 @@ impl CachedFeed {
             })
             .collect();
         self.trim_history();
+    }
+
+    pub fn unchanged(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        for article in &self.articles {
+            if let Some(state) = self.history.get_mut(&article.id) {
+                state.new = false;
+                state.last_seen = self.generation;
+            }
+        }
     }
 
     pub fn status(&self, index: usize) -> Status {
@@ -156,11 +176,13 @@ impl CachedFeed {
                 state,
             });
         }
+        self.validator = None;
         deleted.reverse();
         Ok(deleted)
     }
 
     pub fn restore(&mut self, deleted: &[DeletedArticle]) {
+        self.validator = None;
         let mut restored = BTreeSet::new();
         for entry in deleted {
             let id = &entry.article.id;

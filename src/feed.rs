@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod full;
+mod validator;
+pub use validator::Validator;
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -84,7 +86,7 @@ impl Article {
     }
 
     pub fn fingerprint(&self) -> String {
-        article_hash(&[
+        fields_hash(&[
             "content",
             &self.title,
             self.date.as_deref().unwrap_or(""),
@@ -93,7 +95,7 @@ impl Article {
     }
 }
 
-fn article_hash(fields: &[&str]) -> String {
+fn fields_hash(fields: &[&str]) -> String {
     let mut hash = Sha256::new();
     for field in fields {
         hash.update((field.len() as u64).to_be_bytes());
@@ -470,13 +472,13 @@ fn parse(body: &[u8], url: &Url) -> Result<Feed> {
                 None
             };
             let id = if !entry.id.is_empty() {
-                article_hash(&["entry", &entry.id])
+                fields_hash(&["entry", &entry.id])
             } else if let Some(link) = entry
                 .links
                 .iter()
                 .find(|link| link.rel.as_deref().is_none_or(|rel| rel == "alternate"))
             {
-                article_hash(&["link", &link.href])
+                fields_hash(&["link", &link.href])
             } else {
                 String::new()
             };
@@ -665,7 +667,13 @@ fn decode_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+pub enum Update {
+    Fresh(Feed, Option<Validator>),
+    Unchanged,
+}
+
 pub struct Download {
+    pub validator: Option<Validator>,
     pub url: Url,
     pub gzip: bool,
     pub bytes: Vec<u8>,
@@ -683,6 +691,7 @@ pub enum Target {
     Feed {
         local_access: bool,
         allow_http: bool,
+        validator: Option<Validator>,
     },
     Article,
 }
@@ -702,16 +711,17 @@ impl Network {
         }
     }
 
-    pub fn download(&self, original: &Url, target: Target) -> Result<Download> {
-        let (local_access, allow_http, article) = match target {
+    pub fn download(&self, original: &Url, target: Target) -> Result<Option<Download>> {
+        let (local_access, allow_http, article, validator) = match target {
             Target::Article => {
                 ensure!(full::eligible(original), "Invalid article URL");
-                (false, false, true)
+                (false, false, true, None)
             }
             Target::Feed {
                 local_access,
                 allow_http,
-            } => (local_access, allow_http, false),
+                validator,
+            } => (local_access, allow_http, false, validator),
         };
         let deadline = Instant::now() + Duration::from_secs(22);
         let allow_http = allow_http && public_http_candidate(original);
@@ -801,11 +811,16 @@ impl Network {
             } else {
                 "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.1"
             };
-            let response = agent
+            let request = agent
                 .get(uri)
                 .header("Accept", accept)
-                .header(ACCEPT_ENCODING, "gzip, identity")
-                .call();
+                .header(ACCEPT_ENCODING, "gzip, identity");
+            let condition = validator.as_ref().and_then(|v| v.header(original, &url));
+            let response = match condition {
+                Some((name, value)) => request.header(name, value),
+                None => request,
+            }
+            .call();
             let mut response = if proxy.is_some() {
                 response.map_err(|error| match error {
                     ureq::Error::StatusCode(code) => anyhow::anyhow!("Feed returned HTTP {code}"),
@@ -842,6 +857,10 @@ impl Network {
                 continue;
             }
 
+            if response.status() == StatusCode::NOT_MODIFIED {
+                ensure!(condition.is_some(), "Unexpected HTTP 304");
+                return Ok(None);
+            }
             ensure!(
                 response.status().is_success(),
                 "Feed returned HTTP {}",
@@ -874,7 +893,17 @@ impl Network {
                 .limit(MAX_FEED_BYTES)
                 .read_to_vec()
                 .context("Reading feed response")?;
-            return Ok(Download { url, gzip, bytes });
+            let validator = if !article && response.status() == StatusCode::OK {
+                Validator::from_headers(original, &url, response.headers())
+            } else {
+                None
+            };
+            return Ok(Some(Download {
+                url,
+                gzip,
+                bytes,
+                validator,
+            }));
         }
         unreachable!("the redirect limit is enforced in the loop")
     }
@@ -1171,7 +1200,7 @@ mod tests {
             article.video_url().as_deref(),
             Some("https://www.youtube.com/watch?v=AbCdEf_12-3")
         );
-        assert_eq!(article.id, article_hash(&["entry", "yt:video:AbCdEf_12-3"]));
+        assert_eq!(article.id, fields_hash(&["entry", "yt:video:AbCdEf_12-3"]));
         let full_id = std::str::from_utf8(bytes)?.replace(
             "yt:channel:abcdefghijklmnopqrstuv",
             "yt:channel:UCabcdefghijklmnopqrstuv",
