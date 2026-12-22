@@ -40,9 +40,10 @@ and next decision with the maintainer so they can steer the next step.
 6. **Verify and document.** Run the locked Rust tests and sandbox self-check.
    Repeat the benchmarks after fixes. Update the README with actual behavior
    and report measured costs, remaining limitations and any unverified checks.
-7. **Test on the maintainer’s hardware.** Use the release Flatpak in the
-   maintainer’s usual Wayland session. Keep this step pending until results
-   from that machine are available.
+7. **Test on the maintainer’s hardware.** Initial results for v1.2.0 are
+   [recorded in BENCHMARKS.md](BENCHMARKS.md#step-7-on-device-check).
+   Retain the two-CPU ceiling. For future comparisons, use the release
+   Flatpak in the maintainer’s usual Wayland session.
    - Run `flatpak run local.plainrss.Reader --check-sandbox`. Record the build,
      CPU, Intel graphics model, RAM and sandbox result.
    - Spend about 10 minutes reading and switching feeds during **Fetch all**.

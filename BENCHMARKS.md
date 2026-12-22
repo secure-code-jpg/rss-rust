@@ -5,6 +5,28 @@ A quick response can free a slot before the reader reaches the limit. The
 single-host test in `tests/isolation.rs` holds 50 requests open at once and
 checks that the launcher rejects an extra job.
 
+## Step 7 on-device check
+
+The maintainer reported successful normal refreshes and responsive interactive
+use with the v1.2.0 Flatpak. The sandbox self-check passed for all five roles.
+Landlock scoped abstract host sockets and SELinux remained enforcing.
+
+| Logical CPUs | Fetch all elapsed | CPU time | Peak cgroup memory | Idle memory before / after |
+|---|---:|---:|---:|---:|
+| 1 | ~5.85 s | 2.681 s | 149.9 MiB | 51.0 / 72.5 MiB |
+| 2 | ~4.47 s | 2.609 s | 159.2 MiB | 51.5 / 68.4 MiB |
+
+Keep the current limit of two logical CPUs. The second run finished 1.38 s
+sooner with similar total CPU time and a 9.3 MiB higher peak. Each setting
+had one run. Click timing, network conditions and cache state can affect
+the difference. Feed count and GPU activity were unreported.
+
+The [helper](tools/plain-rss-step7.py) measures the whole app cgroup.
+Its peak includes charged file cache since launch. The headless tests below
+use a different memory metric. The helper showed 0.00% idle CPU in its
+three-second samples. A separate desktop observation showed roughly 60 MB
+and 0.1–0.2% idle CPU. See the [repeat procedure](SECUREBLUE.md#5-compare-one-and-two-logical-cpus).
+
 ## HTTPS and cached refreshes
 
 The headless release test refreshed 30 approved loopback HTTPS feeds with
