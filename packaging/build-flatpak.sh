@@ -5,7 +5,9 @@ project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project"
 
 app_id=local.plainrss.Reader
-stage=$(mktemp -d)
+# Cargo executes build scripts here. Keep them off cache and tmpfs mounts.
+mkdir -p "$project/.flatpak-work"
+stage=$(mktemp -d "$project/.flatpak-work/build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 destination=${1:-"$project/plain-rss-$(flatpak --default-arch).flatpak"}
 case "$destination" in
@@ -20,7 +22,9 @@ cargo vendor --locked --versioned-dirs "$stage/source/vendor" > "$stage/vendor-c
 sed 's|^directory = .*|directory = "vendor"|' "$stage/vendor-config.toml" > "$stage/source/.cargo/config.toml"
 "$project/packaging/dependency-licenses.sh" "$stage/source/vendor" "$stage/source/third-party-licenses"
 
-flatpak-builder --user --install-deps-from=flathub --force-clean \
+# Respect the installed SDK and its extension origins, including filtered
+# remotes. A disposable build has no need for a rofiles-fuse cache mount.
+flatpak-builder --disable-download --disable-rofiles-fuse \
     --state-dir="$stage/builder" --repo="$stage/repo" \
     "$stage/build" "$stage/$app_id.yml"
 if [ ! -s "$stage/build/files/share/app-info/xmls/$app_id.xml.gz" ]; then

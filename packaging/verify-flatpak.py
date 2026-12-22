@@ -118,7 +118,12 @@ def main():
     bundle = args.bundle.resolve(strict=True)
     verify_catalog(bundle, args.version)
 
-    with tempfile.TemporaryDirectory(prefix="plain-rss-verify-") as temporary:
+    # The test installation contains executables. Use the normal Flatpak
+    # storage location on systems that restrict execution from caches.
+    data_home = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share"
+    storage = Path(data_home) / "flatpak"
+    with tempfile.TemporaryDirectory(prefix=".plain-rss-verify-",
+                                     dir=storage if storage.is_dir() else None) as temporary:
         root = Path(temporary)
         installation = args.test_installation or root / "flatpak"
         env = dict(os.environ, FLATPAK_USER_DIR=str(installation.resolve()))

@@ -32,19 +32,34 @@ flatpak run local.plainrss.Reader
 
 The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on first install. KDE's desktop portal presents the system file picker for import and export.
 
-## Build your own Flatpak - fedora
+## Build your own Flatpak on Fedora
 
-1. Install the build tools. Use Cargo and Rust 1.95 or newer. `rustc --version` shows your current version.
+1. Use Cargo and Rust 1.95 or newer. On conventional Fedora, install any missing build tools with the following command. On Secureblue or Fedora Atomic with the tools already installed, skip this step.
 
    ```sh
-   sudo dnf install flatpak flatpak-builder appstream-compose dbus-tools python3 git cargo rust
+   run0 dnf install flatpak flatpak-builder appstream-compose dbus-tools python3 git cargo rust
    ```
 
-2. Clone the release you want to build and set up the Flatpak build runtime.
+2. Use a standalone checkout outside other Cargo workspaces. For a fresh checkout of the current source, run
 
    ```sh
-   git clone --branch v0.1.8 --single-branch https://github.com/secure-code-jpg/rss-rust.git plain-rss
-   cd plain-rss
+   mkdir -p ~/Projects
+   git clone https://github.com/secure-code-jpg/rss-rust.git ~/Projects/rss-rust
+   cd ~/Projects/rss-rust
+   ```
+
+   **Secureblue with an existing compiler setup** — Use the standard user installation. If the following checks pass, skip to step 3. The Rust extension can come from a separate filtered remote such as `local-llm-tools`. Plain RSS does not require LLVM or any change to the verified Flathub subset.
+
+   ```sh
+   unset FLATPAK_USER_DIR
+   flatpak info org.freedesktop.Platform//26.08
+   flatpak info org.freedesktop.Sdk//26.08
+   flatpak info org.freedesktop.Sdk.Extension.rust-stable//26.08
+   ```
+
+   On systems where Flathub provides all three dependencies, install them with
+
+   ```sh
    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
    flatpak install --user flathub \
      org.freedesktop.Platform//26.08 \
@@ -52,7 +67,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
      org.freedesktop.Sdk.Extension.rust-stable//26.08
    ```
 
-   You can also unpack `plain-rss-0.1.8-source.tar.gz` from the release and run the same Flatpak commands from the extracted directory. Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
+   Allow roughly 4 GB for the SDK and Rust extension, plus space for the runtime and build files.
 
 3. Build the bundle, then install and launch it in a Plasma Wayland session.
 
@@ -63,7 +78,7 @@ The bundle uses Freedesktop Platform 26.08. Flatpak may download the runtime on 
    flatpak run local.plainrss.Reader
    ```
 
-   The build script copies the exact dependencies from `Cargo.lock` into a temporary staging directory and compiles inside the SDK with Cargo offline. Allow internet access to download the SDK and source crates. The resulting `.flatpak` is written to the project directory. The script checks the finished bundle’s embedded license and installs it in a temporary test installation to verify permissions, sandbox startup, local fetch, and OPML import. The temporary installation can download the runtime if it is unavailable system-wide.
+   Cargo downloads missing locked sources into its cache. The script stages a private build under `.flatpak-work/` and compiles offline with the installed SDK. Flatpak Builder leaves the installed SDK and its extensions alone. The script checks the bundle's embedded license, permissions, sandbox startup, local feed refresh and OPML import in a temporary test installation. That installation can download the runtime if it is unavailable system-wide. Verification leaves your installed reader untouched.
 
 4. Check the installed permissions and sandbox from the terminal.
 
