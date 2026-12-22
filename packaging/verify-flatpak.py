@@ -87,10 +87,20 @@ def smoke(flatpak, directory, options=()):
             ready, denied, fetched, imported = replies(result.stdout)
             require(ready == "Ready", "Worker did not start")
             require("requires approval" in denied.get("Error", ""), "Local access was not checked")
-            require(fetched["Feed"]["articles"][0]["text"] == "Bundle smoke test", "Incorrect feed content")
+            # SimpleHTTPRequestHandler supplies Last-Modified for the fixture.
+            require("Validated" in fetched, f"Expected feed and validator, got {fetched!r}")
+            feed, validator = fetched["Validated"]
+            require(feed["articles"][0]["text"] == "Bundle smoke test", "Incorrect feed content")
             require(imported["Subscriptions"] == [{
                 "title": "Example", "url": "https://example.org/rss", "local_access": False, "allow_http": False,
             }], "Incorrect OPML import")
+            conditional = b"\x01" + url + b"\x00" + json.dumps(validator).encode()
+            repeat = flatpak(
+                "run", "--user", *options, APP, "--fetch-supervisor",
+                input=frame(conditional), capture_output=True,
+            )
+            require(list(replies(repeat.stdout)) == ["Ready", "Unchanged"],
+                    "Expected HTTP 304 on repeat feed request")
         finally:
             server.shutdown()
             thread.join()
