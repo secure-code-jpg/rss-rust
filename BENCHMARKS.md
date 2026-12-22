@@ -26,6 +26,13 @@ use a different memory metric. The helper showed 0.00% idle CPU in its
 three-second samples. A separate desktop observation showed roughly 60 MB
 and 0.1–0.2% idle CPU. See the [repeat procedure](SECUREBLUE.md#5-compare-one-and-two-logical-cpus).
 
+**CPU placement.** The two-CPU run used logical CPUs 0 and 2. Linux listed
+both in `cpu_core`, and `lscpu` mapped them to distinct physical cores on
+the same socket. The existing policy of selecting the first two allowed
+CPUs therefore used two performance cores on this machine. Keep the
+two-CPU limit without hard-coding IDs. Other systems can number cores
+differently.
+
 ## Short follow-up with 40 local feeds
 
 A temporary headless release harness used the v1.2.0 refresh code on an AMD
@@ -51,12 +58,6 @@ the full refresh, then 2,336, 2,376 and 2,376 KiB. No disposable workers
 remained at these samples. The check preserved read status and cleared New.
 This short run excludes rendering and cannot explain the desktop cgroup
 increase or rule out longer-term growth.
-
-**CPU placement.** Keep up to two logical CPUs from the allowed mask.
-The reader selects the first two permitted IDs. The VM has no Intel hybrid
-cores, and the IDs alone cannot establish whether the maintainer's pair
-shares a physical core or which core types it uses. No Intel-specific
-placement change is justified by these results.
 
 ## HTTPS and cached refreshes
 
