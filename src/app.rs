@@ -16,7 +16,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Fullscreen, Theme, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::articles::{CachedFeed, DeletedArticle, Status};
 use crate::feed::full::Content;
@@ -1214,9 +1214,12 @@ impl Reader {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, window: &Arc<Window>) {
+        // The software painter clears the whole buffer to the panel color once.
+        let center = egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(root.style()).fill(Color32::TRANSPARENT));
         if self.fullscreen {
             if let (Some(feed), Some(_)) = (self.selected_feed, self.selected_article) {
-                egui::CentralPanel::default().show(root, |ui| {
+                center.show(root, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         self.reading_controls(ui, window);
                         ui.add_enabled_ui(!self.busy, |ui| self.content_controls(ui));
@@ -1229,7 +1232,9 @@ impl Reader {
             self.set_fullscreen(window, false);
         }
         let mut editing_url = false;
-        egui::Panel::top("toolbar").show(root, |ui| {
+        let edge = egui::Frame::side_top_panel(root.style()).fill(Color32::TRANSPARENT);
+        let toolbar = egui::Panel::top("toolbar").frame(edge);
+        toolbar.show(root, |ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let field = ui.add(
@@ -1310,10 +1315,13 @@ impl Reader {
         }
 
         if self.status.is_some() || !self.fetch_problems.is_empty() {
-            egui::Panel::bottom("status").show(root, |ui| self.fetch_status(ui));
+            egui::Panel::bottom("status")
+                .frame(edge)
+                .show(root, |ui| self.fetch_status(ui));
         }
 
         egui::Panel::left("feeds")
+            .frame(edge)
             .default_size(218.0)
             .size_range(192.0..=340.0)
             .resizable(true)
@@ -1423,7 +1431,7 @@ impl Reader {
                 }
             });
 
-        egui::CentralPanel::default().show(root, |ui| {
+        center.show(root, |ui| {
             let Some(feed_index) = self.selected_feed else {
                 ui.label("Add a feed URL or import a subscription list.");
                 return;
@@ -1515,7 +1523,7 @@ impl Reader {
                         .wrap_mode(TextWrapMode::Truncate)
                         .min_size(egui::vec2(ui.available_width(), 24.0));
                     let response = ui.add_enabled(!self.busy, button);
-                    if response.on_hover_text(&article.title).clicked() {
+                    if response.clicked() {
                         if let Some(indices) = self.bulk_selection.as_mut() {
                             if !indices.remove(&index) {
                                 indices.insert(index);
@@ -1523,6 +1531,9 @@ impl Reader {
                         } else {
                             opened = Some(index);
                         }
+                    }
+                    if response.hovered() || response.ctx.has_accesskit_node(response.id) {
+                        response.on_hover_text(&article.title);
                     }
                 }
             });
@@ -1790,7 +1801,14 @@ impl Display {
         let ctx = reader.ctx.clone();
         let input = self.input.take_egui_input(&self.window);
         let window = &self.window;
-        let output = ctx.run_ui(input, |ui| reader.ui(ui, window));
+        let mut background = Color32::TRANSPARENT;
+        let output = ctx.run_ui(input, |ui| {
+            background = ui.visuals().panel_fill;
+            // Scroll fades need the background color even though we paint it ourselves.
+            let info = egui::UiStackInfo::default().with_frame(egui::Frame::NONE.fill(background));
+            let mut root = ui.new_child(egui::UiBuilder::new().ui_stack_info(info));
+            reader.ui(&mut root, window);
+        });
         self.input.handle_platform_output_with_event_loop(
             window,
             event_loop,
@@ -1805,10 +1823,6 @@ impl Display {
             .surface
             .buffer_mut()
             .map_err(|error| anyhow::anyhow!("Reading Wayland buffer: {error}"))?;
-        let background = match self.window.theme() {
-            Some(Theme::Dark) => Color32::from_rgb(25, 27, 29),
-            _ => Color32::from_rgb(249, 249, 249),
-        };
         self.painter.paint(
             &mut buffer,
             size.width as usize,

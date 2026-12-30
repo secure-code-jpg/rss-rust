@@ -206,7 +206,9 @@ fn parse_download(
     match downloaded.split_first() {
         Some((&DOWNLOAD_OK, payload)) if payload.len() >= 3 => {
             let mut parser = Client::start_role("--feed-parser", downloads)?;
-            parser.exchange(payload, deadline, MAX_FEED_REPLY, downloads)
+            parser.send(payload, deadline, downloads)?;
+            drop(downloaded);
+            parser.receive(deadline, MAX_FEED_REPLY, downloads)
         }
         Some((&DOWNLOAD_ERROR, error)) if error.len() <= 384 => {
             bail!("{}", feed::clean_title(std::str::from_utf8(error)?))
