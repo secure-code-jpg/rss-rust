@@ -33,6 +33,34 @@ CPUs therefore used two performance cores on this machine. Keep the
 two-CPU limit without hard-coding IDs. Other systems can number cores
 differently.
 
+## Cache, painting and parser memory
+
+Temporary headless harnesses compared the locked release code at `66602be`
+with the optimizations on an AMD Linux VM. Timings are medians of 21
+alternating pairs on one logical CPU.
+
+| Workload | Before | After |
+|---|---:|---:|
+| Cache update, ASCII | 9.72 ms | 5.56 ms |
+| Cache update, mixed Unicode | 13.55 ms | 9.02 ms |
+| Software paint, dark theme at 1× | 13.26 ms | 6.76 ms |
+| Software paint, dark theme at 1.5× | 14.44 ms | 8.40 ms |
+
+The cache test decoded, validated, migrated, refreshed, revalidated and
+serialized 40 feeds with 20 articles of 2 KiB each. IDs were stable and
+there were no deletions. Output bytes matched. Timing excludes disk and
+network I/O. The painter drew a synthetic 1280 × 800 reader layout from
+prepared meshes. Across both themes, scales and fullscreen modes, pixel
+values differed by at most one level per color channel. These timings
+exclude layout and Wayland presentation.
+
+Seven alternating pairs of isolated loopback requests returned identical
+articles and left no workers running. With 20 articles in a 41 KiB feed,
+median sampled peak anonymous RAM across the supervisor and its children
+was about 2.4 MiB in both builds. Padding the XML to 4 MiB with whitespace
+raised the peaks to 17.6 MiB before and 13.7 MiB after releasing the
+launcher's input buffer early. Sampling can miss brief peaks.
+
 ## Short follow-up with 40 local feeds
 
 A temporary headless release harness used the v1.2.0 refresh code on an AMD

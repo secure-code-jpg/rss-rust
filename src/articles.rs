@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -74,8 +76,8 @@ impl CachedFeed {
         {
             self.validator = None;
         }
-        for article in &self.articles {
-            self.history.entry(article.id.clone()).or_default();
+        for id in ids {
+            self.history.entry(id).or_default();
         }
         self.trim_history();
     }
@@ -89,18 +91,25 @@ impl CachedFeed {
             .articles
             .into_iter()
             .filter(|article| {
-                let fingerprint = article.fingerprint();
-                if self.deleted.contains(&article.id)
-                    || self.deleted.contains(&fingerprint)
+                if self.deleted.contains(&article.id) {
+                    return false;
+                }
+                // Older entries may have used a content hash before the feed supplied an ID.
+                let fingerprint = (!self.deleted.is_empty()).then(|| article.fingerprint());
+                if fingerprint
+                    .as_ref()
+                    .is_some_and(|id| self.deleted.contains(id))
                     || !ids.insert(article.id.clone())
                 {
                     return false;
                 }
-                let previous = self
-                    .history
-                    .get(&article.id)
-                    .copied()
-                    .or_else(|| self.history.get(&fingerprint).copied());
+                if let Some(state) = self.history.get_mut(&article.id) {
+                    state.new = false;
+                    state.last_seen = self.generation;
+                    return true;
+                }
+                let fingerprint = fingerprint.unwrap_or_else(|| article.fingerprint());
+                let previous = self.history.get(&fingerprint);
                 self.history.insert(
                     article.id.clone(),
                     ArticleState {
@@ -145,17 +154,17 @@ impl CachedFeed {
         read: bool,
         save: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
-        let id = self.articles[index].id.clone();
+        let id = &self.articles[index].id;
         let state = self
             .history
-            .get_mut(&id)
+            .get_mut(id)
             .context("Missing article reading history")?;
         let previous = *state;
         state.read = read;
         state.new = false;
         let result = save(self);
         if result.is_err() {
-            self.history.insert(id, previous);
+            self.history.insert(id.clone(), previous);
         }
         result
     }

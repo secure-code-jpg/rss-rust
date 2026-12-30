@@ -197,10 +197,7 @@ fn parse_response(bytes: &[u8], query: &Packet<'_>) -> io::Result<Vec<IpAddr>> {
         || !reply.has_flags(PacketFlag::RESPONSE)
         || reply.has_flags(PacketFlag::TRUNCATION)
         || reply.opcode() != OPCODE::StandardQuery
-        || !question
-            .qname
-            .to_string()
-            .eq_ignore_ascii_case(&expected.qname.to_string())
+        || question.qname != expected.qname
         || question.qtype != expected.qtype
         || question.qclass != expected.qclass
     {
@@ -210,17 +207,17 @@ fn parse_response(bytes: &[u8], query: &Packet<'_>) -> io::Result<Vec<IpAddr>> {
         return Ok(Vec::new());
     }
 
-    let mut name = expected.qname.to_string();
+    let mut name = &expected.qname;
     for _ in 0..8 {
         let mut next = None;
         let mut addresses = Vec::new();
         for record in &reply.answers {
-            if record.class != CLASS::IN || !record.name.to_string().eq_ignore_ascii_case(&name) {
+            if record.class != CLASS::IN || &record.name != name {
                 continue;
             }
             match &record.rdata {
                 RData::A(record) => addresses.push(Ipv4Addr::from(record.address).into()),
-                RData::CNAME(record) => next = Some(record.to_string()),
+                RData::CNAME(record) => next = Some(&record.0),
                 _ => {}
             }
         }
@@ -249,9 +246,16 @@ mod tests {
             false,
         ));
         let mut reply = query.clone().into_reply();
+        reply.questions[0].qname = Name::new("Feed.Example")?;
         let ip = Ipv4Addr::new(192, 0, 2, 1);
         reply.answers.push(ResourceRecord::new(
             name,
+            CLASS::IN,
+            60,
+            RData::CNAME(Name::new("Alias.Example")?.into()),
+        ));
+        reply.answers.push(ResourceRecord::new(
+            Name::new("alias.example")?,
             CLASS::IN,
             60,
             RData::A(ip.into()),

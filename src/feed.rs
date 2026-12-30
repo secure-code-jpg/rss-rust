@@ -143,12 +143,18 @@ fn display_character(character: char) -> bool {
 }
 
 fn plain(text: &str) -> bool {
+    if text.is_ascii() {
+        // A non-short-circuiting scan lets the compiler check several bytes at once.
+        return text
+            .bytes()
+            .fold(true, |ok, b| ok & (b == b'\n' || !b.is_ascii_control()));
+    }
     text.chars()
         .all(|character| character == '\n' || display_character(character))
 }
 
 pub fn clean_title(title: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(title.len().min(MAX_TITLE));
     for word in title.split_whitespace() {
         let before_word = result.len();
         if !result.is_empty() && result.len() < MAX_TITLE {
@@ -163,7 +169,7 @@ pub fn clean_title(title: &str) -> String {
             break;
         }
     }
-    result.trim_end().to_owned()
+    result
 }
 
 fn push_chars(output: &mut String, text: &str, limit: usize, allow_lines: bool) {
@@ -275,7 +281,7 @@ fn text_content(value: &str, kind: &str) -> String {
     match kind.split(';').next().unwrap_or("").trim() {
         "text/html" | "application/xhtml+xml" => visible_html(value),
         "text/plain" => {
-            let mut plain = String::new();
+            let mut plain = String::with_capacity(value.len().min(MAX_TEXT));
             push_chars(&mut plain, value, MAX_TEXT, true);
             plain.trim().to_owned()
         }

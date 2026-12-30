@@ -1685,6 +1685,28 @@ mod tests {
     }
 
     #[test]
+    fn supplied_ids_preserve_content_based_read_and_deleted_state() -> Result<()> {
+        use crate::articles::Status;
+
+        let without_id = || {
+            let mut feed = numbered_feed(0..1);
+            feed.articles[0].id = feed.articles[0].fingerprint();
+            feed
+        };
+        let mut cache = CachedFeed::default();
+        cache.refresh(without_id());
+        cache.mark_read(0, true, |_| Ok(()))?;
+        cache.refresh(numbered_feed(0..1));
+        assert!(matches!(cache.status(0), Status::Read));
+
+        cache.refresh(without_id());
+        cache.delete(&std::collections::BTreeSet::from([0]))?;
+        cache.refresh(numbered_feed(0..1));
+        assert!(cache.articles.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn undo_uses_the_last_successfully_saved_generation() -> Result<()> {
         use crate::articles::Status;
         use std::collections::BTreeSet;
