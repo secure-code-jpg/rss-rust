@@ -33,12 +33,16 @@ Plain RSS is a small, text-only feed reader for Linux on Wayland. Add a feed URL
 - For a malformed, invalid or oversized cache, choose **Reset cache…** and then **Permanently discard cache** to erase that feed’s cached articles, reading history, saved deletions and undo actions. **Cancel** leaves them intact. Use **Fetch selected** to start fresh. For permission errors, unsafe file types or other storage problems, fix the file and select the feed again.
 - Deleted article titles and text are removed from the cache. The app keeps an opaque identifier so the article stays gone on future fetches, with room for 8,192 saved deletions per feed. Feeds that supply neither an article ID nor a stable link use the displayed content as the identifier.
 
-## Install 
+## Install
+
+Download `plain-rss-linux-x86_64.flatpak` and `plain-rss-linux-x86_64.flatpak.sha256` from the [latest release](https://github.com/secure-code-jpg/rss-rust/releases/latest). Save them together and run `sha256sum -c plain-rss-linux-x86_64.flatpak.sha256` before installation.
+
+For a development build, open [Build Flatpak](https://github.com/secure-code-jpg/rss-rust/actions/workflows/flatpak-build.yml) and select **Run workflow**. Leave **release_tag** blank. Extract the single `plain-rss-linux-x86_64.flatpak` file from the resulting ZIP. Maintainers can publish both release downloads by running the workflow on `main` with a new version tag such as `v2.0`.
 
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 
 ```sh
-flatpak install --user ./plain-rss-1.2.0-linux-x86_64.flatpak
+flatpak install --user ./plain-rss-linux-x86_64.flatpak
 flatpak run local.plainrss.Reader
 ```
 
