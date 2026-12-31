@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+mod folders;
+mod reading;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +26,8 @@ use crate::feed::full::Content;
 use crate::render::Painter;
 use crate::store::{self, CacheError, RemovedCache, Store, Subscription};
 use crate::worker::{Client, FeedRequest, FeedSource, MAX_ACTIVE};
+use folders::{Folder, FolderDialog};
+use reading::Headlines;
 
 const MAX_UNDO: usize = 5;
 
@@ -315,30 +320,63 @@ fn group_index(url: &Url) -> usize {
 struct NewCounts {
     by_feed: HashMap<Url, usize>,
     totals: [usize; 2],
+    folders: BTreeMap<String, Folder>,
 }
 
 impl NewCounts {
+    // Rebuild membership only on subscription changes. Never open another
+    // feed's article cache to move a subscription or update a folder badge.
+    fn regroup(&mut self, feeds: &[Subscription]) {
+        self.totals = [0; 2];
+        for folder in self.folders.values_mut() {
+            folder.members.clear();
+            folder.new_count = 0;
+        }
+        for (index, feed) in feeds.iter().enumerate() {
+            let count = self.by_feed.get(&feed.url).copied().unwrap_or(0);
+            if feed.folder.is_empty() {
+                self.totals[group_index(&feed.url)] += count;
+            } else {
+                let folder = match self.folders.get_mut(&feed.folder) {
+                    Some(folder) => folder,
+                    None => self.folders.entry(feed.folder.clone()).or_default(),
+                };
+                folder.members.push(index);
+                folder.new_count += count;
+            }
+        }
+        self.folders.retain(|_, folder| !folder.members.is_empty());
+    }
+
     // Read one bounded cache at a time; retain only the counts.
-    fn load<'a>(&mut self, store: &Store, urls: impl Iterator<Item = &'a Url>) {
-        for url in urls {
-            if let Ok(cache) = store.load_cache(url) {
-                self.set(url, cache.new_count());
+    fn load<'a>(&mut self, store: &Store, feeds: impl Iterator<Item = &'a Subscription>) {
+        for feed in feeds {
+            if let Ok(cache) = store.load_cache(&feed.url) {
+                self.set(feed, cache.new_count());
             }
         }
     }
 
-    fn set(&mut self, url: &Url, count: usize) -> bool {
-        let old = if let Some(value) = self.by_feed.get_mut(url) {
+    fn total(&mut self, feed: &Subscription) -> &mut usize {
+        if let Some(folder) = self.folders.get_mut(&feed.folder) {
+            &mut folder.new_count
+        } else {
+            &mut self.totals[group_index(&feed.url)]
+        }
+    }
+
+    fn set(&mut self, feed: &Subscription, count: usize) -> bool {
+        let old = if let Some(value) = self.by_feed.get_mut(&feed.url) {
             if *value == count {
                 return false;
             }
             std::mem::replace(value, count)
         } else {
-            self.by_feed.insert(url.clone(), count);
+            self.by_feed.insert(feed.url.clone(), count);
             0
         };
         // Each feed contributes once, bounded by MAX_FEEDS * MAX_ARTICLES.
-        let total = &mut self.totals[group_index(url)];
+        let total = self.total(feed);
         *total = *total - old + count;
         true
     }
@@ -346,22 +384,15 @@ impl NewCounts {
     fn clear(&mut self) {
         self.by_feed.clear();
         self.totals = [0; 2];
-    }
-
-    fn remove(&mut self, url: &Url) {
-        if let Some(count) = self.by_feed.remove(url) {
-            self.totals[group_index(url)] -= count;
+        for folder in self.folders.values_mut() {
+            folder.new_count = 0;
         }
     }
 
-    fn retain(&mut self, subscribed: &HashSet<&Url>) {
-        self.by_feed.retain(|url, count| {
-            let keep = subscribed.contains(url);
-            if !keep {
-                self.totals[group_index(url)] -= *count;
-            }
-            keep
-        });
+    fn remove(&mut self, feed: &Subscription) {
+        if let Some(count) = self.by_feed.remove(&feed.url) {
+            *self.total(feed) -= count;
+        }
     }
 }
 
@@ -404,6 +435,17 @@ fn headline_width(available: f32) -> Option<f32> {
     (available >= MIN_LIST + MIN_BODY).then(|| (available / 3.0).clamp(MIN_LIST, 320.0))
 }
 
+// show_rows only lays out the visible range. A keyboard jump or folder
+// move may target a row outside that range.
+fn reveal_row(ui: &egui::Ui, first_visible: usize, target: usize, height: f32) {
+    let y = (target as f32 - first_visible as f32) * (height + ui.spacing().item_spacing.y);
+    let pos = ui.max_rect().left_top() + egui::vec2(0.0, y);
+    ui.scroll_to_rect(
+        egui::Rect::from_min_size(pos, egui::vec2(1.0, height)),
+        None,
+    );
+}
+
 struct Reader<P = EventLoopProxy<Notification>> {
     ctx: egui::Context,
     proxy: P,
@@ -412,12 +454,15 @@ struct Reader<P = EventLoopProxy<Notification>> {
     subscription_rows: Vec<SubscriptionRow>,
     collapsed: [bool; 2],
     new_counts: NewCounts,
+    folder_dialog: Option<FolderDialog>,
+    reveal_feed: bool,
     cache: CachedFeed,
     cache_error: Option<CacheError>,
     cache_stamp: Option<store::CacheStamp>,
     confirming_reset: bool,
     selected_feed: Option<usize>,
     selected_article: Option<usize>,
+    headlines: Headlines,
     article_view: ArticleView,
     request_number: u64,
     reset_scroll: bool,
@@ -437,6 +482,7 @@ struct Reader<P = EventLoopProxy<Notification>> {
 #[derive(Clone, Copy)]
 enum SubscriptionRow {
     Heading(usize),
+    Folder(usize),
     Feed(usize),
 }
 
@@ -450,13 +496,18 @@ impl<P> Reader<P> {
         status: Option<String>,
     ) -> Self {
         let mut new_counts = NewCounts::default();
-        new_counts.load(&store, subscriptions.iter().skip(1).map(|feed| &feed.url));
+        new_counts.regroup(&subscriptions);
+        new_counts.load(&store, subscriptions.iter().skip(1));
         let mut reader = Self {
             ctx,
             proxy,
-            subscription_rows: Vec::with_capacity(subscriptions.len() + 2),
+            subscription_rows: Vec::with_capacity(
+                subscriptions.len() + new_counts.folders.len() + 2,
+            ),
             collapsed: [false; 2],
             new_counts,
+            folder_dialog: None,
+            reveal_feed: false,
             store,
             subscriptions,
             cache: CachedFeed::default(),
@@ -465,6 +516,7 @@ impl<P> Reader<P> {
             confirming_reset: false,
             selected_feed: None,
             selected_article: None,
+            headlines: Headlines::default(),
             article_view: ArticleView::Feed,
             request_number: 0,
             reset_scroll: false,
@@ -558,8 +610,16 @@ impl<P> Reader<P> {
                 continue;
             }
             for (index, feed) in self.subscriptions.iter().enumerate() {
-                if group_index(&feed.url) == group {
+                if feed.folder.is_empty() && group_index(&feed.url) == group {
                     rows.push(SubscriptionRow::Feed(index));
+                }
+            }
+        }
+        for folder in self.new_counts.folders.values() {
+            if let Some(&first) = folder.members.first() {
+                rows.push(SubscriptionRow::Folder(first));
+                if !folder.collapsed {
+                    rows.extend(folder.members.iter().copied().map(SubscriptionRow::Feed));
                 }
             }
         }
@@ -569,6 +629,18 @@ impl<P> Reader<P> {
         self.collapsed[group] = !self.collapsed[group];
         self.rebuild_rows();
         self.ctx.request_repaint();
+    }
+
+    fn toggle_folder(&mut self, first: usize) {
+        if let Some(folder) = self
+            .new_counts
+            .folders
+            .get_mut(&self.subscriptions[first].folder)
+        {
+            folder.collapsed = !folder.collapsed;
+            self.rebuild_rows();
+            self.ctx.request_repaint();
+        }
     }
 
     fn select_feed(&mut self, index: usize) {
@@ -584,15 +656,16 @@ impl<P> Reader<P> {
         self.selected_feed = Some(index);
         self.cache_error = None;
         self.confirming_reset = false;
-        let url = &self.subscriptions[index].url;
+        self.headlines.clear();
+        let feed = &self.subscriptions[index];
         self.cache = match selection {
             Ok((cache, stamp)) => {
                 self.cache_stamp = stamp;
-                self.new_counts.set(url, cache.new_count());
+                self.new_counts.set(feed, self.headlines.index(&cache));
                 cache
             }
             Err(error) => {
-                self.new_counts.remove(url);
+                self.new_counts.remove(feed);
                 self.cache_stamp = None;
                 self.cache_error = Some(error);
                 CachedFeed::default()
@@ -612,7 +685,10 @@ impl<P> Reader<P> {
         let subscribed: HashSet<_> = feeds.iter().map(|feed| &feed.url).collect();
         self.fetch_problems
             .retain(|url, _| subscribed.contains(url));
-        self.new_counts.retain(&subscribed);
+        self.new_counts
+            .by_feed
+            .retain(|url, _| subscribed.contains(url));
+        self.new_counts.regroup(&feeds);
         self.subscriptions = feeds;
         self.rebuild_rows();
     }
@@ -625,13 +701,12 @@ impl<P> Reader<P> {
         }
         if evictions.rebuild {
             self.new_counts.clear();
-            self.new_counts
-                .load(&self.store, self.subscriptions.iter().map(|s| &s.url));
+            self.new_counts.load(&self.store, self.subscriptions.iter());
             reload = true;
         } else if !evictions.files.is_empty() {
             for (index, sub) in self.subscriptions.iter().enumerate() {
                 if evictions.files.contains(&self.store.article_path(&sub.url)) {
-                    self.new_counts.set(&sub.url, 0);
+                    self.new_counts.set(sub, 0);
                     reload |= self.selected_feed == Some(index);
                 }
             }
@@ -652,11 +727,11 @@ impl<P> Reader<P> {
         }
     }
 
-    fn update_selected_new_count(&mut self) {
+    fn update_headlines(&mut self) {
         if let Some(index) = self.selected_feed {
-            let url = &self.subscriptions[index].url;
-            let count = self.cache.new_count();
-            if self.new_counts.set(url, count) {
+            let sub = &self.subscriptions[index];
+            let count = self.headlines.index(&self.cache);
+            if self.new_counts.set(sub, count) {
                 self.ctx.request_repaint();
             }
         }
@@ -682,6 +757,7 @@ impl<P> Reader<P> {
         feeds.push(Subscription {
             url,
             title: String::new(),
+            folder: String::new(),
             local_access: false,
             allow_http: false,
         });
@@ -716,6 +792,7 @@ impl<P> Reader<P> {
             self.open_article(None);
             self.bulk_selection = None;
             self.cache = CachedFeed::default();
+            self.headlines.clear();
         } else {
             self.select_feed(index.min(self.subscriptions.len() - 1));
         }
@@ -777,7 +854,7 @@ impl<P> Reader<P> {
             return Err(error);
         }
         self.remember(Deletion::Articles { url, deleted });
-        self.update_selected_new_count();
+        self.update_headlines();
         self.open_article(None);
         self.bulk_selection = None;
         self.status = Some(format!(
@@ -873,10 +950,14 @@ impl<P> Reader<P> {
     }
 
     fn mark_read(&mut self, article: usize, read: bool) -> Result<()> {
+        self.set_read(article..article + 1, read)
+    }
+
+    fn set_read(&mut self, articles: std::ops::Range<usize>, read: bool) -> Result<()> {
         let index = self.selected_feed.context("Select a feed first")?;
         let url = &self.subscriptions[index].url;
         let mut evictions = Evictions::default();
-        let result = self.cache.mark_read(article, read, |cache| {
+        let result = self.cache.mark_read(articles, read, |cache| {
             self.store
                 .save_cache_with_evictions(url, cache, &mut self.cache_stamp, |path| {
                     evictions.record(path)
@@ -884,7 +965,7 @@ impl<P> Reader<P> {
         });
         self.reconcile_caches(evictions, result.is_err());
         result?;
-        self.update_selected_new_count();
+        self.update_headlines();
         Ok(())
     }
 
@@ -910,14 +991,14 @@ impl<P> Reader<P> {
             if self.selected_feed.is_none() {
                 self.select_feed(0);
             }
-            let added_urls = self
+            let added_feeds = self
                 .subscriptions
                 .iter()
                 .enumerate()
                 .skip(before)
                 .filter(|(index, _)| self.selected_feed != Some(*index))
-                .map(|(_, sub)| &sub.url);
-            self.new_counts.load(&self.store, added_urls);
+                .map(|(_, sub)| sub);
+            self.new_counts.load(&self.store, added_feeds);
         }
         Ok(added)
     }
@@ -992,7 +1073,9 @@ impl<P> Reader<P> {
         for (index, url, outcome) in outcomes {
             match outcome {
                 Ok(SavedFeed { title, new_count }) => {
-                    self.new_counts.set(&url, new_count);
+                    if let Some(sub) = self.subscriptions.get(index).filter(|s| s.url == url) {
+                        self.new_counts.set(sub, new_count);
+                    }
                     reload |= self
                         .selected_feed
                         .is_some_and(|i| self.subscriptions[i].url == url);
@@ -1214,6 +1297,9 @@ impl Reader {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, window: &Arc<Window>) {
+        if let Some(target) = self.shortcuts() {
+            self.fetch(target);
+        }
         // The software painter clears the whole buffer to the panel color once.
         let center = egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(root.style()).fill(Color32::TRANSPARENT));
@@ -1231,7 +1317,6 @@ impl Reader {
             }
             self.set_fullscreen(window, false);
         }
-        let mut editing_url = false;
         let edge = egui::Frame::side_top_panel(root.style()).fill(Color32::TRANSPARENT);
         let toolbar = egui::Panel::top("toolbar").frame(edge);
         toolbar.show(root, |ui| {
@@ -1243,7 +1328,6 @@ impl Reader {
                             .desired_width(220.0)
                             .char_limit(store::MAX_URL),
                     );
-                    editing_url = field.has_focus();
                     let submit = ui
                         .add_enabled(!self.new_url.trim().is_empty(), egui::Button::new("Add"))
                         .clicked()
@@ -1261,6 +1345,7 @@ impl Reader {
                             self.client.is_some() && self.selected_feed.is_some(),
                             egui::Button::new("Fetch selected"),
                         )
+                        .on_hover_text("Ctrl+R")
                         .clicked()
                         && let Some(index) = self.selected_feed
                     {
@@ -1271,6 +1356,7 @@ impl Reader {
                             self.client.is_some() && !self.subscriptions.is_empty(),
                             egui::Button::new("Fetch all"),
                         )
+                        .on_hover_text("Ctrl+Shift+R")
                         .clicked()
                     {
                         self.fetch(FetchTarget::All);
@@ -1306,14 +1392,6 @@ impl Reader {
                 }
             }
         });
-        if !self.busy
-            && !editing_url
-            && root.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Z))
-            && let Err(error) = self.undo_deletion()
-        {
-            self.status = Some(format!("{error:#}"));
-        }
-
         if self.status.is_some() || !self.fetch_problems.is_empty() {
             egui::Panel::bottom("status")
                 .frame(edge)
@@ -1326,8 +1404,14 @@ impl Reader {
             .size_range(192.0..=340.0)
             .resizable(true)
             .show(root, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.strong("Subscriptions");
+                    if self.selected_feed.is_some()
+                        && ui.add_enabled(!self.busy, egui::Button::new("Folder…"))
+                            .on_hover_text("Move this subscription or manage folders (Ctrl+Shift+F)").clicked()
+                    {
+                        self.folder_dialog = Some(FolderDialog::default());
+                    }
                     if let Some(index) = self.selected_feed
                         && ui
                             .add_enabled(!self.busy, egui::Button::new("Remove"))
@@ -1379,18 +1463,35 @@ impl Reader {
                     .id_salt("subscriptions")
                     .auto_shrink([false, false])
                     .show_rows(ui, height, self.subscription_rows.len(), |ui, rows| {
+                        if std::mem::take(&mut self.reveal_feed)
+                            && let Some(row) = self.subscription_rows.iter().position(|r| {
+                                matches!(r, SubscriptionRow::Feed(i) if Some(*i) == self.selected_feed)
+                            })
+                        {
+                            reveal_row(ui, rows.start, row, height);
+                        }
                         let row_size = egui::vec2(ui.available_width(), height);
                         for position in rows {
-                            let index = match self.subscription_rows[position] {
+                            let row = self.subscription_rows[position];
+                            let mut heading = |title: RichText, count: usize| {
+                                let total = RichText::new(format!("{count} new")).size(size);
+                                let button = egui::Button::new(title.size(size).strong()).right_text(total)
+                                    .wrap_mode(TextWrapMode::Truncate);
+                                if ui.add(button.min_size(row_size)).clicked() {
+                                    toggle = Some(row);
+                                }
+                            };
+                            let index = match row {
                                 SubscriptionRow::Heading(group) => {
-                                    let title = GROUP_LABELS[group][usize::from(self.collapsed[group])];
-                                    let count = self.new_counts.totals[group];
-                                    let title = RichText::new(title).size(size).strong();
-                                    let total = RichText::new(format!("{count} new")).size(size);
-                                    let button = egui::Button::new(title).right_text(total);
-                                    if ui.add(button.min_size(row_size)).clicked() {
-                                        toggle = Some(group);
-                                    }
+                                    let label = GROUP_LABELS[group][usize::from(self.collapsed[group])];
+                                    heading(RichText::new(label), self.new_counts.totals[group]);
+                                    continue;
+                                }
+                                SubscriptionRow::Folder(first) => {
+                                    let name = &self.subscriptions[first].folder;
+                                    let folder = &self.new_counts.folders[name];
+                                    let arrow = if folder.collapsed { "▶" } else { "▼" };
+                                    heading(RichText::new(format!("{arrow} {name}")), folder.new_count);
                                     continue;
                                 }
                                 SubscriptionRow::Feed(index) => index,
@@ -1423,8 +1524,10 @@ impl Reader {
                             }
                         }
                     });
-                if let Some(group) = toggle {
-                    self.toggle_group(group);
+                match toggle {
+                    Some(SubscriptionRow::Heading(group)) => self.toggle_group(group),
+                    Some(SubscriptionRow::Folder(first)) => self.toggle_folder(first),
+                    _ => {}
                 }
                 if let Some(index) = selection {
                     self.select_feed(index);
@@ -1499,15 +1602,31 @@ impl Reader {
                 self.article_body(&mut ui.new_child(builder), feed_index, youtube);
             }
         });
+        self.show_folders();
     }
 
     fn headlines(&mut self, ui: &mut egui::Ui, feed_index: usize) {
+        const HEIGHT: f32 = 24.0;
+        let count = self.headlines.rows(self.cache.articles.len());
+        let reveal = self.headlines.take_scroll_row();
+        if count == 0 {
+            ui.weak("No unread items in this feed.");
+            return;
+        }
         let mut opened = None;
         ScrollArea::vertical()
-            .id_salt(("headlines", self.subscriptions[feed_index].url.as_str()))
+            .id_salt((
+                "headlines",
+                self.subscriptions[feed_index].url.as_str(),
+                self.headlines.only_unread,
+            ))
             .auto_shrink([false, false])
-            .show_rows(ui, 24.0, self.cache.articles.len(), |ui, rows| {
-                for index in rows {
+            .show_rows(ui, HEIGHT, count, |ui, rows| {
+                if let Some(row) = reveal {
+                    reveal_row(ui, rows.start, row, HEIGHT);
+                }
+                for row in rows {
+                    let index = self.headlines.article(row);
                     let article = &self.cache.articles[index];
                     let state = match self.cache.status(index) {
                         Status::New => "New",
@@ -1521,7 +1640,7 @@ impl Reader {
                     );
                     let button = egui::Button::selectable(selected, label)
                         .wrap_mode(TextWrapMode::Truncate)
-                        .min_size(egui::vec2(ui.available_width(), 24.0));
+                        .min_size(egui::vec2(ui.available_width(), HEIGHT));
                     let response = ui.add_enabled(!self.busy, button);
                     if response.clicked() {
                         if let Some(indices) = self.bulk_selection.as_mut() {
@@ -1538,13 +1657,7 @@ impl Reader {
                 }
             });
         if let Some(index) = opened {
-            ui.ctx().request_repaint();
-            self.open_article(Some(index));
-            if !matches!(self.cache.status(index), Status::Read)
-                && let Err(error) = self.mark_read(index, true)
-            {
-                self.status = Some(format!("{error:#}"));
-            }
+            self.read_article(index);
         }
     }
 
@@ -1576,8 +1689,13 @@ impl Reader {
                 }
                 if youtube {
                     if let Some(link) = article.video_url() {
-                        if ui.button("Copy video link").clicked() {
+                        if ui
+                            .button("Copy video link")
+                            .on_hover_text("Ctrl+Shift+C")
+                            .clicked()
+                        {
                             ui.ctx().copy_text(link.clone());
+                            self.status = Some("Video link copied".into());
                         }
                         ui.add(Label::new(link).wrap().selectable(true));
                     } else {
@@ -1667,6 +1785,10 @@ impl Reader {
         let Some(host) = self.publisher().and_then(Url::host_str) else {
             return;
         };
+        let copy = ui
+            .button("Copy article link")
+            .on_hover_text("Ctrl+Shift+C")
+            .clicked();
         match &self.article_view {
             ArticleView::Loading => {
                 ui.weak(format!("Fetching from {host}…"));
@@ -1695,6 +1817,9 @@ impl Reader {
                 }
             }
         }
+        if copy {
+            self.copy_link();
+        }
     }
 
     fn article_controls(&mut self, ui: &mut egui::Ui, window: &Window, youtube: bool) {
@@ -1702,7 +1827,8 @@ impl Reader {
         ui.horizontal_wrapped(|ui| {
             if let Some(indices) = self.bulk_selection.as_mut() {
                 if ui.button("Select all").clicked() {
-                    indices.extend(0..self.cache.articles.len());
+                    let count = self.headlines.rows(self.cache.articles.len());
+                    indices.extend((0..count).map(|row| self.headlines.article(row)));
                 }
                 if ui
                     .add_enabled(
@@ -1717,20 +1843,47 @@ impl Reader {
                     self.bulk_selection = None;
                 }
             } else {
-                if ui.button("Select articles").clicked() {
+                ui.checkbox(&mut self.headlines.only_unread, "Unread only")
+                    .on_hover_text("U");
+                let unread = self.headlines.has_unread();
+                if ui
+                    .add_enabled(unread, egui::Button::new("Next unread"))
+                    .on_hover_text("J for next unread · K for previous unread")
+                    .clicked()
+                {
+                    self.navigate_unread(false);
+                }
+                if ui
+                    .add_enabled(unread, egui::Button::new("Mark all as read"))
+                    .on_hover_text("Mark this feed as read (Shift+M)")
+                    .clicked()
+                {
+                    self.mark_all_read();
+                }
+                if ui
+                    .add_enabled(
+                        !self.headlines.only_unread || unread,
+                        egui::Button::new("Select articles"),
+                    )
+                    .clicked()
+                {
                     self.bulk_selection = Some(BTreeSet::new());
                 }
                 if let Some(index) = self.selected_article {
-                    if ui.button("Delete article").clicked() {
+                    if ui
+                        .button("Delete article")
+                        .on_hover_text("Delete")
+                        .clicked()
+                    {
                         deleting = Some(BTreeSet::from([index]));
                     }
-                    let read = matches!(self.cache.status(index), Status::Read);
+                    let read = !self.cache.unread(index);
                     if ui
                         .button(if read { "Mark unread" } else { "Mark read" })
+                        .on_hover_text("M")
                         .clicked()
-                        && let Err(error) = self.mark_read(index, !read)
                     {
-                        self.status = Some(format!("{error:#}"));
+                        self.toggle_read();
                     }
                     if deleting.is_none() && !youtube {
                         self.reading_controls(ui, window);
@@ -1925,7 +2078,8 @@ impl ApplicationHandler<Notification> for Desktop {
                 let toggle = event.logical_key == Key::Named(NamedKey::F11);
                 let exit = event.logical_key == Key::Named(NamedKey::Escape);
                 let active = self.reader.fullscreen;
-                let readable = self.reader.selected_article.is_some()
+                let readable = self.reader.folder_dialog.is_none()
+                    && self.reader.selected_article.is_some()
                     && self.reader.bulk_selection.is_none()
                     && self.reader.selected_feed.is_some_and(|index| {
                         crate::feed::youtube_channel_id(&self.reader.subscriptions[index].url)
@@ -2025,6 +2179,7 @@ mod tests {
                     url: store::feed_url(url)?,
                     title: String::new(),
                     allow_http: false,
+                    folder: String::new(),
                     local_access: false,
                 })
             })
@@ -2033,13 +2188,24 @@ mod tests {
 
     // Rebuild the reference from disk without using the incremental code or new_count.
     fn check_counts(reader: &Reader<()>) -> Result<()> {
-        let mut counts = HashMap::new();
+        let mut totals = [0; 2];
+        let mut folders = BTreeMap::<&str, usize>::new();
         for (index, sub) in reader.subscriptions.iter().enumerate() {
             let cache = reader.store.load_cache(&sub.url)?;
             let count = (0..cache.articles.len())
                 .filter(|&i| matches!(cache.status(i), Status::New))
                 .count();
-            counts.insert(&sub.url, count);
+            assert_eq!(
+                reader.new_counts.by_feed.get(&sub.url),
+                Some(&count),
+                "{}",
+                sub.url
+            );
+            if sub.folder.is_empty() {
+                totals[group_index(&sub.url)] += count;
+            } else {
+                *folders.entry(&sub.folder).or_default() += count;
+            }
             if Some(index) == reader.selected_feed {
                 assert_eq!(
                     serde_json::to_vec(&reader.cache)?,
@@ -2047,11 +2213,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(reader.new_counts.by_feed.len(), counts.len());
-        let mut totals = [0; 2];
-        for (url, count) in counts {
-            totals[group_index(url)] += count;
-            assert_eq!(reader.new_counts.by_feed.get(url), Some(&count), "{url}");
+        assert_eq!(reader.new_counts.by_feed.len(), reader.subscriptions.len());
+        assert_eq!(reader.new_counts.folders.len(), folders.len());
+        for (name, count) in folders {
+            assert_eq!(reader.new_counts.folders[name].new_count, count);
         }
         assert_eq!(reader.new_counts.totals, totals);
         Ok(())
@@ -2146,7 +2311,7 @@ mod tests {
             let mut cached = store.load_cache(&sub.url)?;
             if pass == 0 {
                 assert_eq!(cached.new_count(), 2);
-                cached.mark_read(0, true, |feed| store.save_cache(&sub.url, feed))?;
+                cached.mark_read(0..1, true, |feed| store.save_cache(&sub.url, feed))?;
             } else {
                 assert!(matches!(cached.status(0), Status::Read));
                 assert!(matches!(cached.status(1), Status::Unread));
@@ -2185,6 +2350,7 @@ mod tests {
             feeds.push(Subscription {
                 title: id.to_string(),
                 url: store::feed_url(&format!("https://example.org/{id}"))?,
+                folder: String::new(),
                 local_access: false,
                 allow_http: false,
             });
@@ -2282,6 +2448,110 @@ mod tests {
         assert_eq!(headline_width(570.0), Some(190.0));
         assert_eq!(headline_width(630.0), Some(210.0));
         assert_eq!(headline_width(1500.0), Some(320.0));
+    }
+
+    #[test]
+    fn reading_shortcuts_follow_filtered_indices_and_keep_other_feeds_unread() -> Result<()> {
+        use egui::{Event, Key, Modifiers, OutputCommand};
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        reader.merge(subscriptions()?)?;
+        let link = Url::parse("https://a.example/story")?;
+        let report = batch(&reader, FetchTarget::All, |_| {
+            let mut feed = issue(&[1, 2, 3, 4], 0);
+            feed.articles[2].article_url = Some(link.clone());
+            feed
+        });
+        reader.finish_fetch(report);
+        let ctx = reader.ctx.clone();
+        let press = |reader: &mut Reader<()>, key, modifiers| {
+            let mut input = egui::RawInput::default();
+            for pressed in [true, false] {
+                input.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    modifiers,
+                    pressed,
+                    repeat: false,
+                });
+            }
+            let mut output = ctx.run_ui(input, |_| {
+                reader.shortcuts();
+                reader.show_folders();
+            });
+            output.textures_delta.clear();
+            output.platform_output.commands
+        };
+        reader.mark_read(1, true)?;
+        press(&mut reader, Key::U, Modifiers::NONE);
+        assert_eq!(reader.headlines.rows(4), 3);
+        assert_eq!(reader.headlines.article(1), 2);
+        press(&mut reader, Key::J, Modifiers::NONE);
+        assert_eq!(reader.selected_article, Some(0));
+        press(&mut reader, Key::J, Modifiers::NONE);
+        assert_eq!(reader.selected_article, Some(2));
+        let commands = press(&mut reader, Key::C, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(
+            matches!(commands.as_slice(), [OutputCommand::CopyText(url)] if url == link.as_str())
+        );
+        press(&mut reader, Key::M, Modifiers::NONE);
+        assert!(reader.cache.unread(2));
+        press(&mut reader, Key::K, Modifiers::NONE);
+        assert_eq!(reader.selected_article, Some(3));
+        press(&mut reader, Key::M, Modifiers::SHIFT);
+        assert_eq!(reader.headlines.rows(4), 0);
+        assert_eq!(reader.selected_article, Some(3));
+        assert_eq!(reader.new_counts.totals, [4, 0]);
+        press(&mut reader, Key::F, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(reader.folder_dialog.is_some());
+        press(&mut reader, Key::U, Modifiers::NONE);
+        assert!(reader.headlines.only_unread);
+        let mut input = egui::RawInput::default();
+        input.events.push(Event::Text("Daily".into()));
+        let mut output = ctx.run_ui(input, |_| reader.show_folders());
+        output.textures_delta.clear();
+        press(&mut reader, Key::Enter, Modifiers::NONE);
+        assert!(reader.folder_dialog.is_none());
+        assert_eq!(reader.subscriptions[0].folder, "Daily");
+        drop(reader);
+        let reader = start(root.path())?;
+        assert!(!reader.headlines.has_unread());
+        check_counts(&reader)
+    }
+
+    #[test]
+    fn folders_preserve_selection_counts_and_membership_across_restart() -> Result<()> {
+        use folders::Change;
+        let root = tempfile::tempdir()?;
+        let mut reader = start(root.path())?;
+        let mut feeds = subscriptions()?;
+        feeds[1].url = store::feed_url(
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghijklmnopqrstuv",
+        )?;
+        reader.merge(feeds)?;
+        let report = batch(&reader, FetchTarget::All, |_| issue(&[1, 2], 0));
+        reader.finish_fetch(report);
+        reader.read_article(0);
+        reader.change_folder(Change::Move("Daily".into()))?;
+        assert_eq!(reader.selected_article, Some(0));
+        reader.select_feed(1);
+        reader.change_folder(Change::Move("Daily".into()))?;
+        reader.toggle_folder(0);
+        reader.mark_all_read();
+        assert_eq!(reader.new_counts.totals, [0, 0]);
+        assert_eq!(reader.new_counts.folders["Daily"].new_count, 1);
+        assert_eq!(reader.subscription_rows.len(), 3);
+        check_counts(&reader)?;
+        reader.change_folder(Change::Rename("Daily & weekly".into()))?;
+        reader.remove(1)?;
+        reader.undo_deletion()?;
+        drop(reader);
+        let mut reader = start(root.path())?;
+        assert_eq!(reader.new_counts.folders["Daily & weekly"].members, [0, 1]);
+        reader.change_folder(Change::Ungroup)?;
+        assert!(reader.new_counts.folders.is_empty());
+        assert_eq!(reader.new_counts.totals, [1, 0]);
+        check_counts(&reader)
     }
 
     #[test]
@@ -2492,6 +2762,9 @@ mod tests {
         reader.finish_fetch(report);
         let directory = root.path().join("articles");
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))?;
+        assert!(reader.set_read(0..2, true).is_err());
+        assert_eq!(reader.cache.new_count(), 2);
+        check_counts(&reader)?;
         assert!(reader.delete_articles(&BTreeSet::from([0])).is_err());
         assert!(reader.undo.is_empty());
         check_counts(&reader)?;
@@ -2622,6 +2895,13 @@ mod tests {
         let hold = root.path().join("held");
         fs::rename(&list, &hold)?;
         fs::create_dir(&list)?;
+        assert!(
+            reader
+                .change_folder(folders::Change::Move("News".into()))
+                .is_err()
+        );
+        assert!(reader.subscriptions[0].folder.is_empty());
+        assert!(reader.new_counts.folders.is_empty());
         assert!(reader.remove(0).is_err());
         assert_eq!(fs::read(&path)?, original);
         assert_eq!(reader.selected_feed, Some(0));

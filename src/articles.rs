@@ -148,23 +148,46 @@ impl CachedFeed {
             .count()
     }
 
+    pub fn unread(&self, index: usize) -> bool {
+        !matches!(self.status(index), Status::Read)
+    }
+
     pub fn mark_read(
         &mut self,
-        index: usize,
+        indices: std::ops::Range<usize>,
         read: bool,
         save: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
-        let id = &self.articles[index].id;
-        let state = self
-            .history
-            .get_mut(id)
-            .context("Missing article reading history")?;
-        let previous = *state;
-        state.read = read;
-        state.new = false;
-        let result = save(self);
+        // Only the two flags on cached articles change. Save once and keep
+        // enough to roll back without copying the text or older history.
+        let articles = self
+            .articles
+            .get(indices)
+            .context("Invalid article range")?;
+        let mut previous = [None; MAX_ARTICLES];
+        let edit =
+            articles
+                .iter()
+                .zip(&mut previous)
+                .try_for_each(|(article, old)| -> Result<()> {
+                    let state = self
+                        .history
+                        .get_mut(&article.id)
+                        .context("Missing article reading history")?;
+                    *old = Some((state.read, state.new));
+                    state.read = read;
+                    state.new = false;
+                    Ok(())
+                });
+        let result = edit.and_then(|()| save(self));
         if result.is_err() {
-            self.history.insert(id.clone(), previous);
+            for (article, old) in articles.iter().zip(previous) {
+                if let Some(flags) = old
+                    && let Some(state) = self.history.get_mut(&article.id)
+                {
+                    (state.read, state.new) = flags;
+                }
+            }
         }
         result
     }

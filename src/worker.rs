@@ -518,6 +518,7 @@ impl Client {
                         !feed.local_access
                             && !feed.allow_http
                             && store::feed_url(feed.url.as_str())? == feed.url
+                            && store::folder_name(&feed.folder) == feed.folder
                             && feed::clean_title(&feed.title) == feed.title,
                         "Import worker returned an invalid subscription"
                     );
