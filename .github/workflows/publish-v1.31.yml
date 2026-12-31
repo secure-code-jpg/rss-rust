@@ -1,0 +1,38 @@
+name: Publish Plain RSS v1.31
+on:
+  push:
+    branches: ['publish/flatpak-v1.31']
+    paths: ['.github/workflows/publish-v1.31.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'secure-code-jpg/rss-rust' && github.event.before == '64d510e7ea100de10aca6dfcfacabf450f7e4932e8feb70d29ef4cf03200d01f'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: secure-code-jpg/rss-rust
+    steps:
+      - name: Verify trusted source and exact Actions artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/commits/main --jq .sha)" = '64d510e7ea100de10aca6dfcfacabf450f7e4932e8feb70d29ef4cf03200d01f'
+          gh api repos/$GH_REPO/actions/runs/52978336637 | jq -e '.head_sha == "64d510e7ea100de10aca6dfcfacabf450f7e4932e8feb70d29ef4cf03200d01f" and .conclusion == "success"'
+          gh api repos/$GH_REPO/actions/artifacts/18335472908/zip > build.zip
+          echo '2c16eca200d00d1c25ee6c05c7fe6463fcd34203aed4825b044ece275d04587a  build.zip' | sha256sum -c -
+          unzip -p build.zip 'plain-rss-linux-x86_64.flatpak' > 'plain-rss-linux-x86_64.flatpak'
+          test -s 'plain-rss-linux-x86_64.flatpak'
+          echo '45d639569e6b048cd8d54acae521d7098262257163d349b24f69b172a4554ac8  plain-rss-linux-x86_64.flatpak' | sha256sum -c -
+          sha256sum 'plain-rss-linux-x86_64.flatpak' > SHA256SUMS
+      - name: Publish the verified Linux x86_64 bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create v1.31 'plain-rss-linux-x86_64.flatpak' SHA256SUMS \
+            --target '64d510e7ea100de10aca6dfcfacabf450f7e4932e8feb70d29ef4cf03200d01f' --title 'Plain RSS v1.31' --latest \
+            --notes 'Latest GitHub Flatpak build of the same source as v1.30.
+
+          Linux x86_64 Flatpak from [GitHub Actions](https://github.com/secure-code-jpg/rss-rust/actions/runs/52978336637). Verify the download with SHA256SUMS.'
