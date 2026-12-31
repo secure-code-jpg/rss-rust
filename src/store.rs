@@ -22,6 +22,7 @@ use crate::feed::{Update, Validator, clean_title, profile_feed_url};
 use crate::{worker::Client, xml};
 
 pub const MAX_FEEDS: usize = 1_000;
+pub const MAX_FOLDER_CHARS: usize = 64;
 pub const MAX_URL: usize = 2_048;
 const MAX_OPML: u64 = xml::MAX_BYTES as u64;
 const MAX_ARTICLE_FILE: u64 = 4 * 1024 * 1024;
@@ -31,10 +32,23 @@ pub(crate) const MAX_ARTICLE_CACHE: u64 = 64 * 1024 * 1024;
 pub struct Subscription {
     pub title: String,
     pub url: Url,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
     #[serde(default)]
     pub local_access: bool,
     #[serde(default)]
     pub allow_http: bool,
+}
+
+// A folder is a display label, never a path. Apply the same control and
+// bidirectional character restrictions as feed titles.
+pub fn folder_name(value: &str) -> String {
+    let mut name = clean_title(value);
+    if let Some((end, _)) = name.char_indices().nth(MAX_FOLDER_CHARS) {
+        name.truncate(end);
+        name.truncate(name.trim_end().len());
+    }
+    name
 }
 
 pub fn feed_url(value: &str) -> Result<Url> {
@@ -80,6 +94,7 @@ pub fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
     let mut reader = Reader::from_reader(text.as_bytes());
     reader.config_mut().check_comments = true;
     let mut stack: Vec<String> = Vec::new();
+    let mut folders: Vec<(usize, String)> = Vec::new();
     let mut saw_root = false;
     let mut saw_body = false;
     let mut feeds = Vec::new();
@@ -146,9 +161,22 @@ pub fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
                         feeds.push(Subscription {
                             title: clean_title(&title),
                             url,
+                            folder: folders
+                                .last()
+                                .map(|(_, name)| name.clone())
+                                .unwrap_or_default(),
                             local_access: false,
                             allow_http: false,
                         });
+                    }
+                } else if is_outline && matches!(event, Event::Start(_)) {
+                    // The sidebar has one level. Use the closest named parent.
+                    let label = title.filter(|v| !v.trim().is_empty()).or(text);
+                    if let Some(label) = label {
+                        let folder = folder_name(&label);
+                        if !folder.is_empty() {
+                            folders.push((stack.len(), folder));
+                        }
                     }
                 }
                 if matches!(event, Event::Start(_)) {
@@ -158,6 +186,12 @@ pub fn parse_opml(bytes: &[u8]) -> Result<Vec<Subscription>> {
             }
             Event::End(_) => {
                 ensure!(stack.pop().is_some(), "Unexpected closing tag in OPML");
+                if folders
+                    .last()
+                    .is_some_and(|(depth, _)| *depth == stack.len())
+                {
+                    folders.pop();
+                }
             }
             Event::DocType(_) => bail!("OPML document types are disabled"),
             Event::Text(text) if stack.is_empty() => {
@@ -223,7 +257,21 @@ fn write_opml(output: impl Write, feeds: &[Subscription]) -> Result<()> {
         .write_text_content(BytesText::new("Plain RSS subscriptions"))?;
     writer.write_event(Event::End(BytesEnd::new("head")))?;
     writer.write_event(Event::Start(BytesStart::new("body")))?;
-    for feed in feeds {
+    // Emit a single outline per folder, retaining feed order inside each.
+    let mut ordered: Vec<_> = feeds.iter().collect();
+    ordered.sort_by_key(|feed| &feed.folder);
+    let mut parent = "";
+    for feed in ordered {
+        if parent != feed.folder {
+            if !parent.is_empty() {
+                writer.write_event(Event::End(BytesEnd::new("outline")))?;
+            }
+            parent = &feed.folder;
+            if !parent.is_empty() {
+                let group = BytesStart::new("outline").with_attributes([("text", parent)]);
+                writer.write_event(Event::Start(group))?;
+            }
+        }
         let url = profile_feed_url(feed.url.clone())?;
         let title = if feed.title.is_empty() {
             url.as_str()
@@ -239,6 +287,9 @@ fn write_opml(output: impl Write, feeds: &[Subscription]) -> Result<()> {
             outline.push_attribute(("title", feed.title.as_str()));
         }
         writer.write_event(Event::Empty(outline))?;
+    }
+    if !parent.is_empty() {
+        writer.write_event(Event::End(BytesEnd::new("outline")))?;
     }
     writer.write_event(Event::End(BytesEnd::new("body")))?;
     writer.write_event(Event::End(BytesEnd::new("opml")))?;
@@ -366,6 +417,10 @@ impl Store {
                 let feeds: Vec<Subscription> = serde_json::from_slice(&bytes)?;
                 ensure!(feeds.len() <= MAX_FEEDS, "Too many saved subscriptions");
                 for feed in &feeds {
+                    ensure!(
+                        folder_name(&feed.folder) == feed.folder,
+                        "Invalid saved folder name"
+                    );
                     ensure!(
                         feed_url(feed.url.as_str())? == feed.url,
                         "Invalid saved feed URL"
@@ -1014,6 +1069,7 @@ mod tests {
                 Ok(Subscription {
                     title: format!("Feed {number}"),
                     url: feed_url(&format!("https://example.org/feed/{number}"))?,
+                    folder: String::new(),
                     local_access: false,
                     allow_http: false,
                 })
@@ -1049,6 +1105,7 @@ mod tests {
         let oversized = Subscription {
             title: "x".repeat(xml::MAX_BYTES - 32),
             url: feed_url("https://example.org/feed")?,
+            folder: String::new(),
             local_access: false,
             allow_http: false,
         };
@@ -1060,16 +1117,20 @@ mod tests {
 
     #[test]
     fn imports_nested_opml_and_exports_only_subscriptions() -> Result<()> {
-        let input = br#"<opml version="2.0"><body><outline text="Folder">
+        let input = br#"<opml version="2.0"><body><outline text="Outer"><outline text="A &amp; B">
           <outline xmlUrl="https://example.org/rss?a=1&amp;b=2" text="News &amp; notes"/>
           <outline xmlUrl="https://example.org/rss?a=1&amp;b=2#duplicate" text="Duplicate"/>
-        </outline></body></opml>"#;
+        </outline><outline xmlUrl="https://example.org/other"/></outline>
+        <outline xmlUrl="https://example.org/root"/></body></opml>"#;
         let feeds = parse_opml(input)?;
-        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds.len(), 3);
         assert_eq!(feeds[0].title, "News & notes");
+        assert_eq!(feeds[0].folder, "A & B");
+        assert_eq!(feeds[1].folder, "Outer");
+        assert!(feeds[2].folder.is_empty());
         let mut output = Vec::new();
         write_opml(&mut output, &feeds)?;
-        assert_eq!(parse_opml(&output)?, feeds);
+        assert_eq!(parse_opml(&output)?, [&feeds[2..], &feeds[..2]].concat());
         Ok(())
     }
 
@@ -1094,6 +1155,7 @@ mod tests {
         let feed = Subscription {
             title: "Local feed".to_owned(),
             url: feed_url("http://localhost:9000/feed.xml")?,
+            folder: String::new(),
             local_access: true,
             allow_http: true,
         };
@@ -1395,7 +1457,7 @@ mod tests {
         let store = Store::open_in(root.path().to_owned())?;
         let mut cached = CachedFeed::default();
         cached.refresh(numbered_feed(0..2));
-        cached.mark_read(0, true, |_| Ok(()))?;
+        cached.mark_read(0..1, true, |_| Ok(()))?;
         cached.delete(&BTreeSet::from([1]))?;
         let populated = cache_bytes(&cached)?;
         cached.articles.clear();
@@ -1695,7 +1757,7 @@ mod tests {
         };
         let mut cache = CachedFeed::default();
         cache.refresh(without_id());
-        cache.mark_read(0, true, |_| Ok(()))?;
+        cache.mark_read(0..1, true, |_| Ok(()))?;
         cache.refresh(numbered_feed(0..1));
         assert!(matches!(cache.status(0), Status::Read));
 
@@ -1747,7 +1809,7 @@ mod tests {
         let mut cache = CachedFeed::default();
         cache.refresh(numbered_feed(0..2));
         cache.refresh(numbered_feed(0..4));
-        cache.mark_read(0, true, |_| Ok(()))?;
+        cache.mark_read(0..1, true, |_| Ok(()))?;
         let bulk = cache.delete(&BTreeSet::from([0, 1, 2]))?;
         let single = cache.delete(&BTreeSet::from([0]))?;
         cache.refresh(numbered_feed(4..5));
@@ -1798,13 +1860,13 @@ mod tests {
         assert_eq!(cache.new_count(), 2);
         assert!(
             cache
-                .mark_read(0, true, |_| anyhow::bail!("Saving failed"))
+                .mark_read(0..1, true, |_| anyhow::bail!("Saving failed"))
                 .is_err()
         );
         assert_eq!(cache.new_count(), 2);
-        cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
+        cache.mark_read(0..1, true, |cache| store.save_cache(&url, cache))?;
         assert_eq!(store.load_cache(&url)?.new_count(), 1);
-        cache.mark_read(0, false, |cache| store.save_cache(&url, cache))?;
+        cache.mark_read(0..1, false, |cache| store.save_cache(&url, cache))?;
         assert_eq!(cache.new_count(), 1);
         let deleted = cache.delete(&std::collections::BTreeSet::from([1]))?;
         store.save_cache(&url, &cache)?;
@@ -1851,17 +1913,17 @@ mod tests {
         assert!(matches!(cache.status(0), crate::articles::Status::New));
         assert!(
             cache
-                .mark_read(0, true, |_| anyhow::bail!("Saving failed"))
+                .mark_read(0..1, true, |_| anyhow::bail!("Saving failed"))
                 .is_err()
         );
         assert!(matches!(cache.status(0), crate::articles::Status::New));
-        cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
-        cache.mark_read(0, false, |cache| store.save_cache(&url, cache))?;
+        cache.mark_read(0..1, true, |cache| store.save_cache(&url, cache))?;
+        cache.mark_read(0..1, false, |cache| store.save_cache(&url, cache))?;
         assert!(matches!(
             store.load_cache(&url)?.status(0),
             crate::articles::Status::Unread
         ));
-        cache.mark_read(0, true, |cache| store.save_cache(&url, cache))?;
+        cache.mark_read(0..1, true, |cache| store.save_cache(&url, cache))?;
         store.cache_writer()?.save_feed(&url, incoming())?;
         let mut cache = store.load_cache(&url)?;
         assert!(matches!(cache.status(0), crate::articles::Status::Read));
