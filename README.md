@@ -37,7 +37,9 @@ Plain RSS is a small, text-only feed reader for Linux on Wayland. Add a feed URL
 
 Download `plain-rss-linux-x86_64.flatpak` and `plain-rss-linux-x86_64.flatpak.sha256` from the [latest release](https://github.com/secure-code-jpg/rss-rust/releases/latest). Save them together and run `sha256sum -c plain-rss-linux-x86_64.flatpak.sha256` before installation.
 
-For a development build, open [Build Flatpak](https://github.com/secure-code-jpg/rss-rust/actions/workflows/flatpak-build.yml) and select **Run workflow**. Leave **release_tag** blank. Extract the single `plain-rss-linux-x86_64.flatpak` file from the resulting ZIP. Maintainers can publish both release downloads by running the workflow on `main` with a new version tag such as `v2.0`.
+On Mondays, [Weekly Flatpak](.github/workflows/weekly.yml) publishes the verified `main` build and its SHA-256 checksum if the build is new. Tuesday is a retry. Cleanup runs even without a new build and removes published releases older than two calendar months, keeping the latest release and every Git tag.
+
+For a development build, open [Build Flatpak](https://github.com/secure-code-jpg/rss-rust/actions/workflows/flatpak-build.yml) and select **Run workflow**. Leave **release_tag** blank. Extract the single `plain-rss-linux-x86_64.flatpak` file from the resulting ZIP within one day. Maintainers can publish both release downloads by running the workflow on `main` with a new version tag such as `v2.0`.
 
 From a Plasma Wayland session on x86-64, install the downloaded bundle and launch the app.
 

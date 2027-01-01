@@ -67,16 +67,49 @@ jobs:
           bundle=plain-rss-linux-x86_64.flatpak
           ./packaging/build-flatpak.sh "dist/$bundle"
       - name: Upload only the Linux x86_64 Flatpak
+        if: github.event_name != 'pull_request'
         id: bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: plain-rss-linux-x86_64
+          name: plain-rss-linux-x86_64${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '-weekly' || '' }}
           path: dist/plain-rss-linux-x86_64.flatpak
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 14 || 1 }}
+
+  rotate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'secure-code-jpg/rss-rust'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Retire superseded main bundles and resume an idle weekly schedule
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          NAME: plain-rss-linux-x86_64-weekly
+        run: |
+          set -euo pipefail
+          weekly="repos/$GH_REPO/actions/workflows/weekly.yml"
+          if [[ "$(gh api "$weekly" --jq .state)" == disabled_inactivity ]]; then
+            gh api --method PUT "$weekly/enable"
+          fi
+          # Only earlier main runs can be superseded, even if builds finish out of order.
+          gh api "repos/$GH_REPO/actions/artifacts?name=$NAME&per_page=100" |
+            jq -r --arg name "$NAME" --argjson run "$GITHUB_RUN_ID" --argjson repo "$GITHUB_REPOSITORY_ID" '
+              .artifacts[] | select(.name == $name and .expired == false and
+                .workflow_run.head_branch == "main" and .workflow_run.head_repository_id == $repo and
+                .workflow_run.id > 0 and .workflow_run.id < $run) | .id' |
+          while read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$id"
+          done
 
   release:
+    concurrency: flatpak-release
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''
     needs: build
     runs-on: ubuntu-26.04
