@@ -1,0 +1,118 @@
+name: Weekly Flatpak
+
+on:
+  schedule:
+    # Tuesday retries a missed Monday. The UTC week tag makes this idempotent.
+    - cron: '53 5 * * 1,2'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Verify the build and list changes without publishing or deleting
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  weekly:
+    if: github.repository == 'secure-code-jpg/rss-rust' && github.ref == 'refs/heads/main'
+    concurrency: flatpak-release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview }}
+      FILE: plain-rss-linux-x86_64.flatpak
+    steps:
+      # No checkout or execution of build output with the release token.
+      - name: List published releases
+        id: list
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg file "$FILE" '.[] | select(.draft == false) |
+              {id, tag_name, published_at, target_commitish,
+               digest: [.assets[] | select(.name == $file) | .digest][0]}' > releases.jsonl
+
+      - name: Publish the verified main build once per week
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(date -u +weekly-%G-W%V)
+          if jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" \
+            'select(.tag_name == $tag or .target_commitish == $sha)' releases.jsonl > /dev/null; then
+            echo 'This week or commit already has a release.'
+            exit 0
+          fi
+
+          # Require the exact push on main. Exclude pull requests, tags and manual builds.
+          runs="branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1"
+          for workflow in flatpak-build.yml; do
+            run=$(gh api "repos/$GH_REPO/actions/workflows/$workflow/runs?$runs" |
+              jq -r --arg repo "$GH_REPO" --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
+                select(.head_repository.full_name == $repo and .head_sha == $sha and
+                       .head_branch == "main" and .event == "push" and .conclusion == "success") | .id')
+            if [[ -z "$run" ]]; then
+              echo "No successful $workflow push for $GITHUB_SHA. Keeping the current release."
+              exit 0
+            fi
+          done
+          [[ "$run" =~ ^[0-9]+$ ]]
+          bundle=$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" |
+            jq -ce --arg name 'plain-rss-linux-x86_64-weekly' --arg sha "$GITHUB_SHA" '
+              .artifacts | map(select(.name == $name and .expired == false and
+                .workflow_run.head_sha == $sha and .workflow_run.head_branch == "main" and
+                .workflow_run.head_repository_id == .workflow_run.repository_id)) |
+              select(length == 1) | .[0]')
+          id=$(jq -er .id <<< "$bundle")
+          digest=$(jq -er .digest <<< "$bundle")
+          [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > build.zip
+          echo "${digest#sha256:}  build.zip" | sha256sum -c -
+          test "$(unzip -Z1 build.zip)" = "$FILE"
+          # GitHub requires individual release files to be smaller than 2 GiB.
+          (ulimit -f 2097152; unzip -p build.zip "$FILE" > "$FILE")
+          test -s "$FILE"
+          test "$(stat -c %s "$FILE")" -lt 2147483648
+          sha256sum "$FILE" > "$FILE.sha256"
+          if jq -e --arg hash "sha256:$(cut -d' ' -f1 "$FILE.sha256")" \
+            'select(.digest == $hash)' releases.jsonl > /dev/null; then
+            echo 'This Flatpak is already published.'
+            exit 0
+          fi
+
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" |
+            jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)'
+          echo "Verified $FILE from run $run for $tag at $GITHUB_SHA"
+          if [[ "$PREVIEW" == false ]]; then
+            gh release create "$tag" "$FILE" "$FILE.sha256" --target "$GITHUB_SHA" --latest \
+              --title "$tag" --notes "Linux x86_64 Flatpak from $GITHUB_SHA. Verify with sha256sum -c $FILE.sha256"
+          fi
+
+      - name: Remove releases older than two calendar months and keep all tags
+        if: "!cancelled() && steps.list.outcome == 'success'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          today=$(date -u +%F)
+          month=$(date -u -d "${today%-*}-01 -2 months" +%Y-%m)
+          # Clamp dates such as February 31 to the end of the target month.
+          day=$(date -u -d "$month-${today##*-}" +%F 2>/dev/null || date -u -d "$month-01 +1 month -1 day" +%F)
+          cutoff="${day}T$(date -u +%TZ)"
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .id)
+          [[ "$latest" =~ ^[0-9]+$ ]]
+          jq -r --arg before "$cutoff" --argjson keep "$latest" \
+            'select(.id != $keep and .published_at != null and .published_at < $before) | .id' releases.jsonl |
+          while read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            echo "Expired release $id (published before $cutoff)"
+            if [[ "$PREVIEW" == false ]]; then
+              gh api --method DELETE "repos/$GH_REPO/releases/$id"
+            fi
+          done
