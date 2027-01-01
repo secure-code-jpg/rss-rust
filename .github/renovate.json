@@ -1,8 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["schedule:daily", "helpers:pinGitHubActionDigests"],
+  "extends": [":dependencyDashboard", "schedule:daily", "helpers:pinGitHubActionDigests"],
   "enabledManagers": ["cargo", "github-actions", "rust-toolchain", "custom.regex"],
-  "dependencyDashboard": true,
   "ignoreUnstable": true,
   "platformAutomerge": false,
   "ignoreTests": false,
