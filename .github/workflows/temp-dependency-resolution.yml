@@ -1,0 +1,32 @@
+name: Temporary dependency resolution
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'draft/latest-stable-dependencies'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: rustup update stable
+      - name: Resolve updated lockfile
+        run: |
+          cargo +stable update
+          sha256sum Cargo.lock
+          sed 's/^/LOCKFILE:/' Cargo.lock
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libdbus-1-dev pkg-config
+      - name: Check resolved lockfile
+        run: cargo +stable test --locked --no-fail-fast
