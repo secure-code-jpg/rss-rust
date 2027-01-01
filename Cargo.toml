@@ -8,29 +8,29 @@ rust-version = "1.95"
 description = "A text-only Wayland RSS reader with manual fetching"
 
 [dependencies]
-anyhow = "1"
+anyhow = "1.0.106"
 egui = { git = "https://github.com/storytold/egui", rev = "188bae36336089171a4366e00baf2348bb57e90d", features = ["default_fonts"] }
 egui-winit = { git = "https://github.com/storytold/egui", rev = "188bae36336089171a4366e00baf2348bb57e90d", default-features = false, features = ["wayland", "smithay-clipboard"] }
-encoding_rs = "0.8"
-feed-rs = "3.1"
-flate2 = "1"
-getrandom = "0.4"
-simple-dns = "0.13"
-html5gum = "0.9"
-jiff = "1"
-landlock = "0.4"
-libc = "0.2"
+encoding_rs = "0.8.44"
+feed-rs = "3.1.1"
+flate2 = "1.2.0"
+getrandom = "0.4.4"
+simple-dns = "1.0.0"
+html5gum = "0.9.2"
+jiff = "1.2.0"
+landlock = "0.4.8"
+libc = "0.2.192"
 quick-xml = { version = "0.43", features = ["encoding"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
-rustix = { version = "1.1", features = ["event", "fs", "thread"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "thread"] }
 seccompiler = "0.5"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
-tempfile = "3"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
-url = { version = "2", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+sha2 = "0.11.3"
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen"] }
+tempfile = "3.27.0"
+ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
+url = { version = "2.5.9", features = ["serde"] }
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle", "rwh_06"] }
 
 [profile.release]

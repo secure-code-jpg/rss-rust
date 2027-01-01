@@ -1,8 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [":dependencyDashboard", "schedule:daily", "helpers:pinGitHubActionDigests"],
+  "extends": [":disableDependencyDashboard", "schedule:daily", "helpers:pinGitHubActionDigests"],
   "enabledManagers": ["cargo", "github-actions", "rust-toolchain", "custom.regex"],
   "ignoreUnstable": true,
+  "automerge": true,
   "platformAutomerge": false,
   "ignoreTests": false,
   "osvVulnerabilityAlerts": true,
@@ -14,8 +15,28 @@
   },
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["* 0-3 * * 1"],
-    "automerge": true
+    "schedule": ["* 0-3 * * 1"]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["packaging/io.github.secure_code_jpg.PlainMusic.yml", "flatpak/io.github.secure_code_jpg.VideoPlayer.json"],
+      "matchStrings": [
+        "https://static\\.rust-lang\\.org/dist/(?<component>cargo|rustc|rust-std)-(?<currentValue>\\d+\\.\\d+\\.\\d+)-(?<target>(?:x86_64|aarch64)-unknown-linux-gnu)\\.tar\\.xz(?:\",)?\\s+\"?sha256\"?: \"?(?<currentDigest>[a-f0-9]{64})"
+      ],
+      "depNameTemplate": "{{{component}}}/{{{target}}}",
+      "datasourceTemplate": "custom.rust-archive",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "customDatasources": {
+    "rust-archive": {
+      "defaultRegistryUrlTemplate": "https://static.rust-lang.org/dist/channel-rust-stable.toml",
+      "format": "toml",
+      "transformTemplates": [
+        "($parts := $split('{{{packageName}}}', '/'); $archive := $lookup($lookup(pkg, $parts[0]).target, $parts[1]); {'releases': [{'version': $substringBefore(pkg.rust.version, ' '), 'digest': $archive.xz_hash}]})"
+      ]
+    }
   },
   "packageRules": [
     {
@@ -23,21 +44,14 @@
       "rangeStrategy": "bump"
     },
     {
-      "matchDatasources": ["crate", "github-tags"],
+      "matchDatasources": ["crate"],
       "matchUpdateTypes": ["minor", "patch"],
       "matchIsBreaking": false,
-      "groupName": "compatible dependencies",
-      "automerge": true
-    },
-    {
-      "matchIsBreaking": true,
-      "groupName": "breaking dependencies",
-      "automerge": false
+      "groupName": "compatible dependencies"
     },
     {
       "matchDatasources": ["git-refs"],
-      "groupName": "Git revisions",
-      "automerge": false
+      "groupName": "Git revisions"
     }
   ]
 }
