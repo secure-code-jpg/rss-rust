@@ -1,0 +1,44 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["schedule:daily", "helpers:pinGitHubActionDigests"],
+  "enabledManagers": ["cargo", "github-actions", "rust-toolchain", "custom.regex"],
+  "dependencyDashboard": true,
+  "ignoreUnstable": true,
+  "platformAutomerge": false,
+  "ignoreTests": false,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "schedule": [],
+    "prCreation": "immediate",
+    "vulnerabilityFixStrategy": "highest"
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["* 0-3 * * 1"],
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "matchDatasources": ["crate"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "matchDatasources": ["crate", "github-tags"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchIsBreaking": false,
+      "groupName": "compatible dependencies",
+      "automerge": true
+    },
+    {
+      "matchIsBreaking": true,
+      "groupName": "breaking dependencies",
+      "automerge": false
+    },
+    {
+      "matchDatasources": ["git-refs"],
+      "groupName": "Git revisions",
+      "automerge": false
+    }
+  ]
+}
