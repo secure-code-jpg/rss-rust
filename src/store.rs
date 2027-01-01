@@ -247,7 +247,7 @@ pub fn export_opml(path: &Path, feeds: &[Subscription]) -> Result<()> {
 }
 
 fn write_opml(output: impl Write, feeds: &[Subscription]) -> Result<()> {
-    let mut writer = Writer::new_with_indent(output, b' ', 2);
+    let mut writer = Writer::new_with_indent(output, ' ', 2);
     writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
     let opml = BytesStart::new("opml").with_attributes([("version", "2.0")]);
     writer.write_event(Event::Start(opml))?;
